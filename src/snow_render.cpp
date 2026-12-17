@@ -1,0 +1,255 @@
+// Christmas Spirit: the snow renderer (see snow_shaders.h for what the passes draw).
+#include "snow_render.h"
+
+#include "snow_gl.h"
+#include "snow_shaders.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+namespace xmas {
+using namespace gl;
+
+namespace {
+GLint u(GLuint p, const char* name) { return glGetUniformLocation(p, name); }
+
+void set_light(GLuint p, const Frame& f, const Look& look)
+{
+    glUniform3fv(u(p, "light_ambient"), 1, f.ambient);
+    glUniform3fv(u(p, "light_sun"), 1, f.sun);
+    glUniform3fv(u(p, "light_moon"), 1, f.moon);
+    glUniform3fv(u(p, "to_sun"), 1, f.to_sun);
+    glUniform3fv(u(p, "sky_horizon"), 1, f.sky_horizon);
+    glUniform3fv(u(p, "sky_zenith"), 1, f.sky_zenith);
+    glUniform1f(u(p, "fog_density"), f.fog_density);
+    glUniform1f(u(p, "albedo"), 0.82f * std::clamp(look.brightness, 0.1f, 2.0f));
+}
+} // namespace
+
+unsigned Renderer::link(const char* vs, const char* fs, const char* name)
+{
+    char text[2048];
+    auto stage = [&](GLenum kind, const char* src) -> GLuint {
+        const GLuint s = glCreateShader(kind);
+        glShaderSource(s, 1, &src, nullptr);
+        glCompileShader(s);
+        GLint ok = 0;
+        glGetShaderiv(s, COMPILE_STATUS, &ok);
+        if (!ok) {
+            char info[1536] = {};
+            glGetShaderInfoLog(s, sizeof info, nullptr, info);
+            snprintf(text, sizeof text, "snow: the %s %s shader doesn't compile: %s", name,
+                     kind == VERTEX_SHADER ? "vertex" : "fragment", info);
+            log_(text);
+            glDeleteShader(s);
+            return 0;
+        }
+        return s;
+    };
+    const GLuint v = stage(VERTEX_SHADER, vs), f = stage(FRAGMENT_SHADER, fs);
+    if (!v || !f) return 0;
+    const GLuint p = glCreateProgram();
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glLinkProgram(p);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(p, LINK_STATUS, &ok);
+    if (!ok) {
+        char info[1536] = {};
+        glGetProgramInfoLog(p, sizeof info, nullptr, info);
+        snprintf(text, sizeof text, "snow: the %s shaders don't link: %s", name, info);
+        log_(text);
+        return 0;
+    }
+    return p;
+}
+
+bool Renderer::init()
+{
+    if (ready_) return true;
+    const char* missing = nullptr;
+    if (!gl::load(&missing)) {
+        char text[160];
+        snprintf(text, sizeof text, "snow: OpenGL entry point %s is missing", missing ? missing : "?");
+        log_(text);
+        return false;
+    }
+    flake_ = link(kFlakeVertex, kFlakeFragment, "flake");
+    far_ = link(kFarVertex, kFarFragment, "distant flake");
+    haze_ = link(kFullVertex, kHazeFragment, "haze");
+    if (!flake_ || !far_ || !haze_) return false;
+    glGenVertexArrays(1, &vao_);
+    glGenFramebuffers(1, &fb_);
+    glGenQueries(4, queries_);
+    ready_ = vao_ && fb_;
+    if (!ready_) log_("snow: couldn't create its GL objects");
+    return ready_;
+}
+
+bool Renderer::draw(const Frame& f, const Look& look)
+{
+    if (!ready_ || !f.color_texture || !f.depth_texture || f.width < 16 || f.height < 16) return false;
+
+    // Our own framebuffer holding only the scene colour (the scene depth is read as a texture; attached to the game's
+    // framebuffer it would be a feedback loop). Attached every frame: the game may recreate the texture under the
+    // same name.
+    glBindFramebuffer(DRAW_FRAMEBUFFER, fb_);
+    glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, f.color_texture, 0);
+    if (attached_ != f.color_texture) {
+        if (glCheckFramebufferStatus(DRAW_FRAMEBUFFER) != FRAMEBUFFER_COMPLETE) {
+            log_("snow: the scene colour can't be drawn to");
+            glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, 0, 0);
+            return false;
+        }
+        attached_ = f.color_texture;
+    }
+    const GLenum buffers[1] = {COLOR_ATTACHMENT0};
+    glDrawBuffers(1, buffers);
+    glViewport(0, 0, GLsizei(f.width), GLsizei(f.height));
+    glDisable(DEPTH_TEST);
+    glDisable(CULL_FACE);
+    glDisable(SCISSOR_TEST);
+    glDisable(STENCIL_TEST);
+    glDisable(FRAMEBUFFER_SRGB);
+    glDepthMask(0);
+    glColorMask(1, 1, 1, 1);
+    glEnable(BLEND);
+    glBlendEquationSeparate(FUNC_ADD, FUNC_ADD);
+    glBlendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ZERO, ONE); // premultiplied over, the target's alpha kept
+    glBindVertexArray(vao_);
+
+    // GPU time (read three frames later, never waited for).
+    const int q = query_frame_ & 3;
+    if (query_frame_ >= 4) {
+        GLint avail = 0;
+        glGetQueryObjectiv(queries_[q], QUERY_RESULT_AVAILABLE, &avail);
+        if (avail) {
+            uint64_t ns = 0;
+            glGetQueryObjectui64v(queries_[q], QUERY_RESULT, &ns);
+            gpu_ms_ = gpu_ms_ * 0.9f + float(double(ns) * 1e-6) * 0.1f;
+        }
+    }
+    glBeginQuery(TIME_ELAPSED, queries_[q]);
+    ++query_frame_;
+
+    const float log_x = f.far_plane * f.depth_log_c + 1.0f, log_c = f.depth_log_c;
+    const float amount = std::clamp(f.amount, 0.0f, 1.0f);
+    const float size_scale = std::clamp(look.size, 0.2f, 4.0f);
+
+    glActiveTexture(TEXTURE0 + 0);
+    glBindTexture(TEXTURE_2D, f.depth_texture);
+    glActiveTexture(TEXTURE0 + 1);
+    glBindTexture(TEXTURE_2D, f.weather_depth);
+
+    // 1. Haze.
+    const float haze_k = 0.0045f * std::pow(amount, 1.3f) * std::clamp(look.haze, 0.0f, 3.0f);
+    if (haze_k > 0) {
+        const GLuint p = haze_;
+        glUseProgram(p);
+        set_light(p, f, look);
+        glUniform1i(u(p, "scene_depth"), 0);
+        glUniform2f(u(p, "log_depth"), log_x, log_c);
+        glUniformMatrix4fv(u(p, "inv_a"), 1, 0, f.inv_a);
+        glUniform3fv(u(p, "row3"), 1, f.row3);
+        glUniform1f(u(p, "haze_k"), haze_k);
+        glUniform1f(u(p, "haze_max"), std::min(0.6f, 0.35f * std::clamp(look.haze, 0.0f, 3.0f)));
+        glUniform1f(u(p, "log_depth_far"), f.far_plane);
+        glUniform1i(u(p, "weather_depth"), 1);
+        glUniform1i(u(p, "use_weather"), f.weather_depth ? 1 : 0);
+        glUniform4fv(u(p, "w0"), 1, f.w0);
+        glUniformMatrix4fv(u(p, "wm3"), 1, 0, f.wm3);
+        glDrawArrays(TRIANGLES, 0, 3);
+    }
+
+    // Flake counts: a gentler curve than the snowfall itself, so light snow still shows.
+    auto count = [&](int s, float scale) {
+        return int(std::lround(double(kShellTable[s].flakes) * std::pow(double(amount), 0.75) * std::clamp(scale, 0.0f, 4.0f)));
+    };
+
+    // 2. Distant flakes (point sprites), far shells first.
+    if (look.distant > 0) {
+        const GLuint p = far_;
+        glUseProgram(p);
+        set_light(p, f, look);
+        glUniform1i(u(p, "scene_depth"), 0);
+        glUniform1i(u(p, "weather_depth"), 1);
+        glUniform1i(u(p, "use_weather"), f.weather_depth ? 1 : 0);
+        glUniform2f(u(p, "log_depth"), log_x, log_c);
+        glUniform4fv(u(p, "c0"), 1, f.c0);
+        glUniformMatrix4fv(u(p, "vp3"), 1, 0, f.vp3);
+        glUniform4fv(u(p, "w0"), 1, f.w0);
+        glUniformMatrix4fv(u(p, "wm3"), 1, 0, f.wm3);
+        glUniform1f(u(p, "clock"), f.clock);
+        glUniform2fv(u(p, "proj_scale"), 1, f.proj_scale);
+        glUniform2f(u(p, "viewport"), float(f.width), float(f.height));
+        glUniform1f(u(p, "sea_y"), f.sea_y);
+        glUniform1f(u(p, "radius"), 0.028f * size_scale * (0.8f + 0.5f * f.size));
+        glUniform1f(u(p, "flutter"), std::clamp(look.flutter, 0.0f, 3.0f));
+        glUniform1f(u(p, "opacity"), 0.9f);
+        GLint point_size_was = 0; // the game's state, put back as it was
+        glGetIntegerv(PROGRAM_POINT_SIZE, &point_size_was);
+        glEnable(PROGRAM_POINT_SIZE);
+        const GLint off = u(p, "offs"), box = u(p, "box"), band = u(p, "band"), shell = u(p, "shell");
+        for (int s = kShells - 1; s >= kNearShells; --s) {
+            const int n = count(s, look.amount * look.distant);
+            if (n <= 0) continue;
+            glUniform3fv(off, kClasses, &f.shell_off[s][0][0]);
+            glUniform1f(box, kShellTable[s].box);
+            glUniform4f(band, kShellTable[s].fade_in0, kShellTable[s].fade_in1, kShellTable[s].fade_out0, kShellTable[s].fade_out1);
+            glUniform1i(shell, s);
+            glDrawArrays(POINTS, 0, n);
+        }
+        if (!point_size_was) glDisable(PROGRAM_POINT_SIZE);
+    }
+
+    // 3. Near flakes, shell by shell.
+    {
+        const GLuint p = flake_;
+        glUseProgram(p);
+        set_light(p, f, look);
+        glUniform1i(u(p, "scene_depth"), 0);
+        glUniform1i(u(p, "weather_depth"), 1);
+        glUniform1i(u(p, "use_weather"), f.weather_depth ? 1 : 0);
+        glUniform2f(u(p, "log_depth"), log_x, log_c);
+        glUniform4fv(u(p, "c0"), 1, f.c0);
+        glUniformMatrix4fv(u(p, "vp3"), 1, 0, f.vp3);
+        glUniform4fv(u(p, "w0"), 1, f.w0);
+        glUniformMatrix4fv(u(p, "wm3"), 1, 0, f.wm3);
+        glUniform3fv(u(p, "rel_vel"), kClasses, &f.rel_vel[0][0]);
+        glUniform1f(u(p, "clock"), f.clock);
+        glUniform2fv(u(p, "proj_scale"), 1, f.proj_scale);
+        glUniform2f(u(p, "viewport"), float(f.width), float(f.height));
+        glUniform1f(u(p, "sea_y"), f.sea_y);
+        glUniform2f(u(p, "size_range"), 0.009f * size_scale, (0.026f + 0.03f * std::clamp(f.size, 0.0f, 1.0f)) * size_scale);
+        glUniform1f(u(p, "flutter"), std::clamp(look.flutter, 0.0f, 3.0f));
+        glUniform1f(u(p, "sparkle"), std::clamp(look.sparkle, 0.0f, 3.0f));
+        glUniform1f(u(p, "streak_time"), 0.004f * std::clamp(look.streaks, 0.0f, 3.0f));
+        glUniform1f(u(p, "opacity"), 0.92f);
+        const GLint off = u(p, "offs"), box = u(p, "box"), band = u(p, "band"), shell = u(p, "shell"),
+                    boost = u(p, "size_boost");
+        for (int s = kNearShells - 1; s >= 0; --s) { // far to near
+            const Shell& sh = kShellTable[s];
+            const int n = count(s, look.amount);
+            if (n <= 0) continue;
+            glUniform3fv(off, kClasses, &f.shell_off[s][0][0]);
+            glUniform1f(box, sh.box);
+            glUniform4f(band, sh.fade_in0, sh.fade_in1, sh.fade_out0, sh.fade_out1);
+            glUniform1i(shell, s);
+            glUniform1f(boost, s == 0 ? 1.0f : s == 1 ? 1.6f : 2.4f);
+            glDrawArraysInstanced(TRIANGLES, 0, 6, n);
+        }
+    }
+
+    glEndQuery(TIME_ELAPSED);
+    glBindVertexArray(0);
+    glUseProgram(0);
+    // Let go of the game's texture (an attachment would keep a deleted texture's memory alive).
+    glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, 0, 0);
+    attached_ = 0;
+    return true;
+}
+
+} // namespace xmas

@@ -1,0 +1,184 @@
+// Christmas Spirit: CPU side of the snow (no GL, no game): matrices, the camera, the flakes' motion.
+//
+// The flakes themselves live on the GPU. Each flake is a seed: its place in its shell's box, size, sway, spin and
+// tumble come from a hash of its index. Motion is shared per class (kClasses classes, each with its own fall speed and
+// wind response): the CPU integrates one offset per class (double precision) and hands the shader that offset minus
+// the camera, wrapped into each shell's box. A flake is then at mod(seed + offset + sway, box) around the camera, so
+// flakes stay put in the world while the camera moves, the box follows the camera without any flake ever being moved,
+// and nothing grows without bound (the offsets wrap at a multiple of every box).
+//
+// Sway, spin and tumble use whole multiples of 2*pi / kPeriod as angular speeds, so the shader's clock can wrap at
+// kPeriod seconds without a jump.
+#pragma once
+#include <cmath>
+#include <cstdint>
+
+namespace xmas {
+
+inline constexpr int kClasses = 16;
+inline constexpr int kShells = 5;          // 0..2 near flakes (quads), 3..4 distant flakes (point sprites)
+inline constexpr int kNearShells = 3;
+inline constexpr double kPeriod = 256.0;   // shader clock wrap, seconds
+inline constexpr double kOffsetWrap = 1400; // multiple of every shell box (10, 28, 70, 140, 280 m)
+
+// Flakes: nested shells around the camera; the outer two are the distant snow, drawn as point sprites. A shell draws
+// its flakes between its fade-in and fade-out radii; its box (edge = 2 * fade-out end) is where its flakes wrap, so the
+// wrap is always outside the visible sphere.
+struct Shell {
+    float fade_in0, fade_in1;   // fade-in band (metres; negative: none)
+    float fade_out0, fade_out1; // fade-out band
+    float box;                  // box edge, metres
+    int flakes;                 // flakes at full snowfall and amount 1
+};
+inline constexpr Shell kShellTable[kShells] = {
+    {-2.0f, -1.0f, 4.0f, 5.0f, 10.0f, 17000},
+    {4.0f, 5.0f, 12.0f, 14.0f, 28.0f, 62000},
+    {12.0f, 14.0f, 30.0f, 35.0f, 70.0f, 70000},
+    {30.0f, 35.0f, 60.0f, 70.0f, 140.0f, 90000},
+    {60.0f, 70.0f, 120.0f, 140.0f, 280.0f, 120000},
+};
+
+// Per class: fall speed factor and wind response. Spread so neighbouring indices (class = index % kClasses) differ.
+inline constexpr float kClassFall[kClasses] = {1.00f, 0.62f, 1.38f, 0.81f, 1.17f, 0.70f, 1.49f, 0.93f,
+                                               1.06f, 0.66f, 1.27f, 0.87f, 1.43f, 0.75f, 1.11f, 0.98f};
+inline constexpr float kClassWind[kClasses] = {0.92f, 1.10f, 0.80f, 1.02f, 0.86f, 1.14f, 0.78f, 0.97f,
+                                               1.06f, 0.83f, 1.12f, 0.90f, 0.76f, 1.08f, 0.88f, 1.00f};
+
+struct V3 {
+    double x = 0, y = 0, z = 0;
+};
+inline V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+inline V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+inline V3 operator*(V3 a, double s) { return {a.x * s, a.y * s, a.z * s}; }
+inline double dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline double len(V3 a) { return std::sqrt(dot(a, a)); }
+
+inline double wrap(double x, double period)
+{
+    double r = std::fmod(x, period);
+    if (r < 0) r += period;
+    if (r >= period) r = 0; // fmod rounding at the top end
+    return r;
+}
+
+// GL matrices are column-major: element (row r, column c) is m[c * 4 + r].
+inline double el(const float* m, int r, int c) { return double(m[c * 4 + r]); }
+inline double el(const double* m, int r, int c) { return m[c * 4 + r]; }
+
+// a * b, both column-major 4x4
+inline void mul4(const double* a, const double* b, double* out)
+{
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r) {
+            double s = 0;
+            for (int k = 0; k < 4; ++k) s += a[k * 4 + r] * b[c * 4 + k];
+            out[c * 4 + r] = s;
+        }
+}
+inline void to_double(const float* f, double* d)
+{
+    for (int i = 0; i < 16; ++i) d[i] = double(f[i]);
+}
+inline V3 transform_point(const double* m, V3 p, double& w)
+{
+    w = el(m, 3, 0) * p.x + el(m, 3, 1) * p.y + el(m, 3, 2) * p.z + el(m, 3, 3);
+    return {el(m, 0, 0) * p.x + el(m, 0, 1) * p.y + el(m, 0, 2) * p.z + el(m, 0, 3),
+            el(m, 1, 0) * p.x + el(m, 1, 1) * p.y + el(m, 1, 2) * p.z + el(m, 1, 3),
+            el(m, 2, 0) * p.x + el(m, 2, 1) * p.y + el(m, 2, 2) * p.z + el(m, 2, 3)};
+}
+
+// General 4x4 inverse (column-major). False when singular.
+inline bool invert4(const double* m, double* out)
+{
+    double inv[16];
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+    const double det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (!(std::fabs(det) > 1e-30)) return false;
+    for (int i = 0; i < 16; ++i) out[i] = inv[i] / det;
+    return true;
+}
+
+// The camera of a perspective view-projection matrix: the one point where clip x, y and w are all zero
+// (rows 0, 1 and 3 of vp times (eye, 1)). Holds with a TAA jitter too (it adds a multiple of row 3 to rows 0 and 1).
+inline bool solve_eye(const double* vp, V3& eye)
+{
+    const int rows[3] = {0, 1, 3};
+    double a[3][3], b[3];
+    for (int i = 0; i < 3; ++i) {
+        for (int c = 0; c < 3; ++c) a[i][c] = el(vp, rows[i], c);
+        b[i] = -el(vp, rows[i], 3);
+    }
+    const double det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+                       a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if (!(std::fabs(det) > 1e-20)) return false;
+    auto col = [&](int k) {
+        double t[3][3];
+        for (int i = 0; i < 3; ++i)
+            for (int c = 0; c < 3; ++c) t[i][c] = c == k ? b[i] : a[i][c];
+        return t[0][0] * (t[1][1] * t[2][2] - t[1][2] * t[2][1]) - t[0][1] * (t[1][0] * t[2][2] - t[1][2] * t[2][0]) +
+               t[0][2] * (t[1][0] * t[2][1] - t[1][1] * t[2][0]);
+    };
+    eye = {col(0) / det, col(1) / det, col(2) / det};
+    return std::isfinite(eye.x) && std::isfinite(eye.y) && std::isfinite(eye.z);
+}
+
+// A world matrix that is a plain translation: true with the translation, false for anything else.
+inline bool translation_only(const float* m, V3& t)
+{
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            if (std::fabs(el(m, r, c) - (r == c ? 1.0 : 0.0)) > 1e-4) return false;
+    if (std::fabs(el(m, 3, 0)) > 1e-6 || std::fabs(el(m, 3, 1)) > 1e-6 || std::fabs(el(m, 3, 2)) > 1e-6 ||
+        std::fabs(el(m, 3, 3) - 1.0) > 1e-6)
+        return false;
+    t = {el(m, 0, 3), el(m, 1, 3), el(m, 2, 3)};
+    return std::isfinite(t.x) && std::isfinite(t.y) && std::isfinite(t.z);
+}
+
+// The motion of every class, integrated in double precision. Wind and fall speeds are in metres per second (world).
+struct Motion {
+    V3 offset[kClasses];   // accumulated drift of each class, wrapped at kOffsetWrap
+    double clock = 0;      // seconds, wrapped at kPeriod
+
+    void step(double dt, V3 wind, double fall)
+    {
+        for (int c = 0; c < kClasses; ++c) {
+            V3 v = wind * kClassWind[c];
+            v.y -= fall * kClassFall[c];
+            offset[c] = offset[c] + v * dt;
+            offset[c] = {wrap(offset[c].x, kOffsetWrap), wrap(offset[c].y, kOffsetWrap), wrap(offset[c].z, kOffsetWrap)};
+        }
+        clock = wrap(clock + dt, kPeriod);
+    }
+    // Velocity of a class (for motion streaks).
+    static V3 velocity(int c, V3 wind, double fall)
+    {
+        V3 v = wind * kClassWind[c];
+        v.y -= fall * kClassFall[c];
+        return v;
+    }
+    // What the shader adds to a flake's seed in shell `s`: the class's drift minus the camera, wrapped into the box.
+    V3 shell_offset(int s, int c, V3 eye) const
+    {
+        const double box = kShellTable[s].box;
+        const V3 d = offset[c] - eye;
+        return {wrap(d.x, box), wrap(d.y, box), wrap(d.z, box)};
+    }
+};
+
+} // namespace xmas
