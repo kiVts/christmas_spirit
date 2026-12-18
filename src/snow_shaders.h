@@ -374,17 +374,25 @@ void main() {
     indoor += roof_covered(vec3(0.0, 0.3, 1.5)) ? 0.2 : 0.0;
     indoor += roof_covered(vec3(0.0, 0.3, -1.5)) ? 0.2 : 0.0;
     if (indoor > 0.0) {
-        const int STEPS = 10;
+        // March the line of sight through the roof map until it reaches open air; from there on it counts as outdoors
+        // (a line leaving through a door doesn't go back under a roof). Only samples inside the map count: past its
+        // edge nothing is guessed, and a line that hasn't reached open air by then stays indoors (a large building).
+        const int STEPS = 12;
         float reach = min(scene_dist, 80.0);
         float step_len = reach / float(STEPS);
         float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-        float outdoor = 0.0;
-        bool last_open = false;
+        float first_open = -1.0;
         for (int i = 0; i < STEPS; ++i) {
-            last_open = !roof_covered(dir * ((float(i) + jitter) * step_len));
-            if (last_open) outdoor += step_len;
+            float t = (float(i) + jitter) * step_len;
+            vec3 p = dir * t;
+            vec2 uv = roof_uvz(p).xy;
+            if (use_weather == 0 || any(lessThan(uv, vec2(0.004))) || any(greaterThan(uv, vec2(0.996)))) break;
+            if (!roof_covered(p)) {
+                first_open = max(t - 0.5 * step_len, 0.0);
+                break;
+            }
         }
-        if (last_open) outdoor += scene_dist - reach;   // past the samples: as open as the last one was
+        float outdoor = first_open < 0.0 ? 0.0 : max(scene_dist - first_open, 0.0);
         float hz_in = haze_max * (1.0 - exp2(-1.4427 * haze_k * max(outdoor - 4.0, 0.0)));
         hz = mix(hz, hz_in, indoor);
     }
