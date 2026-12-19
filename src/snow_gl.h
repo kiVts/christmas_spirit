@@ -124,4 +124,26 @@ inline bool load(const char** missing)
 #undef XMAS_GL_LOAD
     return ok;
 }
+
+// A uniform's values. GL writes as many as the uniform has (16 at most: a 4x4 matrix), not as many as the caller wants,
+// so they are read into room for 16 and the first N handed out. Unchanged when the program has no such uniform.
+constexpr int kUniformMax = 16;
+template <int N>
+void uniform(GLuint program, GLint location, float (&out)[N])
+{
+    static_assert(N <= kUniformMax);
+    if (location < 0) return;
+    float all[kUniformMax] = {};
+    glGetUniformfv(program, location, all);
+    for (int i = 0; i < N; ++i) out[i] = all[i];
+}
+template <int N>
+void uniform(GLuint program, GLint location, GLint (&out)[N])
+{
+    static_assert(N <= kUniformMax);
+    if (location < 0) return;
+    GLint all[kUniformMax] = {};
+    glGetUniformiv(program, location, all);
+    for (int i = 0; i < N; ++i) out[i] = all[i];
+}
 } // namespace xmas::gl

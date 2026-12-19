@@ -7,6 +7,7 @@
 // Whenever the mod's snow can't be drawn for a while, or its renderer fails, the game's own snow comes back.
 #include "snow_frame.h"
 #include "snow_gl.h"
+#include "snow_light.h"
 #include "snow_render.h"
 
 #include "game.h"
@@ -22,7 +23,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
-#include <vector>
 
 namespace xmas {
 namespace {
@@ -88,7 +88,7 @@ std::atomic<uint32_t> g_w_changes{0};
 
 struct Capture {
     bool valid = false;
-    float vp[16], world[16], weather[16];
+    float vp[16] = {}, world[16] = {}, weather[16] = {};
     bool has_weather = false;
     GLuint weather_tex = 0;
     GLint viewport[4] = {};
@@ -97,11 +97,6 @@ Capture g_cap;
 uint64_t g_last_capture_ms = 0; // last snow draw the hook saw
 uint64_t g_streak_ms = 0;       // when snow drawing started again after a pause
 std::atomic<uint64_t> g_drawn_ms{0}; // last frame the mod drew its snow
-struct WeatherProgram {
-    GLuint program = 0;
-    GLint vp = -1, weather = -1;
-};
-WeatherProgram g_wprog;
 
 using Build_t = void(__fastcall*)(void*, void*, void*, void*);
 using Draw_t = void(__fastcall*)(void*, void*, uint64_t, int, void*, void*);
@@ -146,15 +141,12 @@ void capture_draw(void* target, const float* world)
     GLint prog = 0;
     glGetIntegerv(CURRENT_PROGRAM, &prog);
     if (prog <= 0) return;
-    if (g_wprog.program != GLuint(prog)) {
-        g_wprog.program = GLuint(prog);
-        g_wprog.vp = glGetUniformLocation(prog, "mat_view_proj");
-        g_wprog.weather = glGetUniformLocation(prog, "mat_world_to_weather_camera");
-        if (g_wprog.vp < 0) {
-            swlog("snow: the weather shader has no camera uniforms (game update?)");
-            g_failed = true;
-            return;
-        }
+    Capture cap;
+    bool has_roof = false;
+    if (!read_weather_program(GLuint(prog), cap.vp, cap.weather, has_roof)) {
+        swlog("snow: the weather shader has no camera uniforms (game update?)");
+        g_failed = true;
+        return;
     }
     // Snow present but the mod hasn't drawn it for a while (the scene event stopped, a view it can't match): the
     // game's own snow again until the mod draws once more.
@@ -165,22 +157,19 @@ void capture_draw(void* target, const float* world)
         g_active = false;
         swlog("snow: not drawn for %.1f s: the game's snow is back until the mod's can be drawn", kGraceMs / 1000.0);
     }
-    glGetUniformfv(prog, g_wprog.vp, g_cap.vp);
     // The world matrix comes from the draw's arguments (the draw is skipped).
     if (!world) return;
-    std::memcpy(g_cap.world, world, sizeof g_cap.world);
-    g_cap.has_weather = false;
-    g_cap.weather_tex = 0;
-    if (g_wprog.weather >= 0 && target) {
-        glGetUniformfv(prog, g_wprog.weather, g_cap.weather);
+    std::memcpy(cap.world, world, sizeof cap.world);
+    if (has_roof && target) {
         const GLuint tex = at<GLuint>(target, kTargetDepthTexture);
         if (tex && glIsTexture(tex)) {
-            g_cap.weather_tex = tex;
-            g_cap.has_weather = true;
+            cap.weather_tex = tex;
+            cap.has_weather = true;
         }
     }
-    glGetIntegerv(VIEWPORT, g_cap.viewport);
-    g_cap.valid = true;
+    glGetIntegerv(VIEWPORT, cap.viewport);
+    cap.valid = true;
+    g_cap = cap;
 }
 
 void __fastcall draw_detour(void* material, void* mesh, uint64_t first, int count, void* target, void* world)
@@ -192,146 +181,9 @@ void __fastcall draw_detour(void* material, void* mesh, uint64_t first, int coun
     g_orig_draw(material, mesh, first, count, target, world);
 }
 
-// --- the game's light pass ---------------------------------------------------------------------------------------
-// The game's sun, moon, ambient and fog values, read from its lighting shader program when the scene event comes.
-// Several variants may exist (graphics settings): the one whose camera is this view's camera is the one in use.
-struct LightProgram {
-    GLuint program = 0;
-    GLint sun_dir = -1, sun_col = -1, sun_int = -1, moon_dir = -1, moon_col = -1, moon_int = -1, amb_lo = -1, amb_hi = -1,
-          sky_h = -1, sky_z = -1, fog = -1, underwater = -1, cam = -1, cam_world = -1, inv_vp = -1;
-};
-std::vector<LightProgram> g_lights;
-uint64_t g_light_scan_ms = 0; // last scan (a miss rescans at once, at most 4 times a second)
-
-void scan_light_programs()
-{
-    g_lights.clear();
-    for (GLuint p = 1; p < 16384; ++p) {
-        if (!glIsProgram(p)) continue;
-        GLint linked = 0;
-        glGetProgramiv(p, LINK_STATUS, &linked);
-        if (!linked) continue;
-        if (glGetUniformLocation(p, "sun_light_intensity_global") < 0) continue;
-        LightProgram l;
-        l.program = p;
-        l.sun_dir = glGetUniformLocation(p, "sun_light_direction");
-        l.sun_col = glGetUniformLocation(p, "sun_light_color");
-        l.sun_int = glGetUniformLocation(p, "sun_light_intensity_global");
-        l.moon_dir = glGetUniformLocation(p, "moon_light_direction");
-        l.moon_col = glGetUniformLocation(p, "moon_light_color");
-        l.moon_int = glGetUniformLocation(p, "moon_light_intensity_global");
-        l.amb_lo = glGetUniformLocation(p, "ambient_color_low");
-        l.amb_hi = glGetUniformLocation(p, "ambient_color_high");
-        l.sky_h = glGetUniformLocation(p, "sky_color_horizon");
-        l.sky_z = glGetUniformLocation(p, "sky_color_zenith");
-        l.fog = glGetUniformLocation(p, "fog_density");
-        l.underwater = glGetUniformLocation(p, "is_underwater");
-        l.cam = glGetUniformLocation(p, "camera_position");
-        l.cam_world = glGetUniformLocation(p, "camera_position_world");
-        l.inv_vp = glGetUniformLocation(p, "mat_view_proj_inverse");
-        if (l.sun_dir < 0 || l.sun_col < 0 || l.amb_lo < 0 || l.amb_hi < 0 || l.cam < 0) continue;
-        g_lights.push_back(l);
-    }
-}
-
-// The light of this frame; false when no light program matches this view's camera.
-bool read_light(Frame& f, V3 cam_g, bool& underwater, double& camera_height)
-{
-    const LightProgram* use = nullptr;
-    for (int attempt = 0; attempt < 2 && !use; ++attempt) {
-        if (attempt == 1) {
-            const uint64_t now = GetTickCount64();
-            if (now - g_light_scan_ms < 250) return false;
-            g_light_scan_ms = now;
-            scan_light_programs();
-        }
-        int alive = 0;
-        const LightProgram* only = nullptr;
-        double nearest = 1e30;
-        for (const auto& l : g_lights) {
-            if (!glIsProgram(l.program)) continue;
-            ++alive;
-            only = &l;
-            float cam[3] = {};
-            glGetUniformfv(l.program, l.cam, cam);
-            const V3 c = {cam[0], cam[1], cam[2]};
-            nearest = std::min(nearest, len(c - cam_g));
-            if (len(c - cam_g) < 0.05 + 1e-5 * len(cam_g)) {
-                use = &l;
-                break;
-            }
-        }
-        if (!use && alive == 1) {
-            // One light program and its camera isn't this one: take it anyway (it is the only light there is).
-            static bool logged = false;
-            if (!logged) {
-                logged = true;
-                swlog("snow: the light pass camera is %.3f m from the weather camera; using the only light program", nearest);
-            }
-            use = only;
-        }
-    }
-    if (!use) return false;
-    float sun_dir[3], sun_col[3], moon_dir[3] = {0, -1, 0}, moon_col[3] = {}, amb_lo[4], amb_hi[4], sky_h[3] = {},
-          sky_z[3] = {}, sun_int = 1, moon_int = 0, fog = 0, cam_world[3] = {};
-    glGetUniformfv(use->program, use->sun_dir, sun_dir);
-    glGetUniformfv(use->program, use->sun_col, sun_col);
-    glGetUniformfv(use->program, use->amb_lo, amb_lo);
-    glGetUniformfv(use->program, use->amb_hi, amb_hi);
-    if (use->sun_int >= 0) glGetUniformfv(use->program, use->sun_int, &sun_int);
-    if (use->moon_dir >= 0) glGetUniformfv(use->program, use->moon_dir, moon_dir);
-    if (use->moon_col >= 0) glGetUniformfv(use->program, use->moon_col, moon_col);
-    if (use->moon_int >= 0) glGetUniformfv(use->program, use->moon_int, &moon_int);
-    if (use->sky_h >= 0) glGetUniformfv(use->program, use->sky_h, sky_h);
-    if (use->sky_z >= 0) glGetUniformfv(use->program, use->sky_z, sky_z);
-    if (use->fog >= 0) glGetUniformfv(use->program, use->fog, &fog);
-    GLint uw = 0;
-    if (use->underwater >= 0) glGetUniformiv(use->program, use->underwater, &uw);
-    underwater = uw != 0;
-    camera_height = 1e9; // unknown here: the caller uses the camera's world height
-    if (use->cam_world >= 0) {
-        glGetUniformfv(use->program, use->cam_world, cam_world);
-        camera_height = cam_world[1];
-    }
-    for (int k = 0; k < 3; ++k) {
-        // Flakes are lit like the game's own snow: mid ambient, full sun and moon.
-        f.ambient[k] = 0.5f * (amb_lo[k] + amb_hi[k]);
-        f.sun[k] = std::max(sun_col[k] * sun_int, 0.0f);
-        f.moon[k] = std::max(moon_col[k] * moon_int, 0.0f);
-        f.to_sun[k] = -sun_dir[k];      // the game's direction points from the sun
-        f.sky_horizon[k] = sky_h[k];
-        f.sky_zenith[k] = sky_z[k];
-    }
-    f.fog_density = std::max(fog, 0.0f);
-    const double n = std::sqrt(double(f.to_sun[0]) * f.to_sun[0] + double(f.to_sun[1]) * f.to_sun[1] + double(f.to_sun[2]) * f.to_sun[2]);
-    if (n > 1e-6)
-        for (float& v : f.to_sun) v = float(v / n);
-    return true;
-}
-
-// The main view's camera this frame from the light pass (its inverse view-projection), for frames the game drew no snow
-// in: the light program whose camera is nearest the last one (within 30 m). False when none.
-bool light_camera(V3 near_g, double* vp)
-{
-    const LightProgram* best = nullptr;
-    double best_d = 30.0;
-    for (const auto& l : g_lights) {
-        if (l.inv_vp < 0 || !glIsProgram(l.program)) continue;
-        float cam[3] = {};
-        glGetUniformfv(l.program, l.cam, cam);
-        const double d = len(V3{cam[0], cam[1], cam[2]} - near_g);
-        if (d < best_d) best_d = d, best = &l;
-    }
-    if (!best) return false;
-    float inv[16];
-    glGetUniformfv(best->program, best->inv_vp, inv);
-    double invd[16];
-    to_double(inv, invd);
-    return invert4(invd, vp);
-}
-
 // --- per frame -----------------------------------------------------------------------------------------------------
 Renderer g_renderer([](const char* s) { swlog("%s", s); });
+LightReader g_light([](const char* s) { swlog("%s", s); });
 Motion g_motion;
 double g_last = 0;
 V3 g_prev_eye, g_eye_vel, g_wind_smooth;
@@ -445,7 +297,7 @@ void on_scene(const swml_event* e, void*)
         if (held && !translation_only(cap.world, offset)) { ++g_counts.other; return; }
         // The usual case: solved in graphics space (small numbers, full precision), world = graphics - offset.
         bool ok = !held && set_camera(f, vp, cap.has_weather ? weather : nullptr, cam_g);
-        if (!ok && g_good.valid && now_ms - g_good_ms < kHoldMs && light_camera(g_good_cam_g, vp)) {
+        if (!ok && g_good.valid && now_ms - g_good_ms < kHoldMs && g_light.camera(g_good_cam_g, vp)) {
             // no usable camera in this capture (or none this frame): the light pass's camera, the last roof map
             if (!held) cap.has_weather = g_good.has_weather, cap.weather_tex = g_good.weather_tex,
                        std::memcpy(cap.weather, g_good.weather, sizeof cap.weather);
@@ -470,7 +322,7 @@ void on_scene(const swml_event* e, void*)
     }
     bool underwater = false;
     double camera_height = 1000;
-    if (!read_light(f, cam_g, underwater, camera_height)) {
+    if (!g_light.read(f, cam_g, underwater, camera_height, now_ms)) {
         ++g_counts.no_light;
         return skipped("no light program for this view");
     }

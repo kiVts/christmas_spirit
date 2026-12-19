@@ -1,5 +1,9 @@
 ﻿# Changelog
 
+## 0.1.2
+
+Fixed a crash that could happen when a world loads.
+
 ## 0.1.1
 
 No hard haze line when looking outside from inside a hangar.
