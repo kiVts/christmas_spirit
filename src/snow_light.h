@@ -13,6 +13,10 @@ namespace xmas {
 // camera matrix.
 bool read_weather_program(gl::GLuint program, float (&view_proj)[16], float (&weather)[16], bool& has_weather);
 
+// The cameras of the game's rain splash program (bound in every main view, snow or not): this frame's and the roof map's.
+// False when one is missing.
+bool read_splash_program(gl::GLuint program, float (&view_proj)[16], float (&roof)[16]);
+
 // The game's sun, moon, ambient and fog values, read from its lighting program. Several variants may exist (graphics
 // settings): the one whose camera is this view's camera is the one in use.
 // The game deletes its programs and makes new ones (a world loads, a graphics setting changes), and a new program can
@@ -30,6 +34,13 @@ public:
     // snow in: the light program whose camera is nearest the last one (within 30 m). False when none.
     bool camera(V3 near_g, double* vp) const;
 
+    // Graphics space minus the world, as of the last read(). False before the first one.
+    bool graphics_offset(V3& offset) const
+    {
+        offset = offset_;
+        return has_offset_;
+    }
+
 private:
     void scan();
 
@@ -37,6 +48,8 @@ private:
     std::vector<gl::GLuint> programs_;
     uint64_t scan_ms_ = 0; // last scan (a miss rescans at once, at most 4 times a second)
     bool logged_only_ = false;
+    V3 offset_;
+    bool has_offset_ = false;
 };
 
 } // namespace xmas

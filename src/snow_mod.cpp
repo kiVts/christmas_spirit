@@ -3,12 +3,23 @@
 // - The game's snow build is shrunk to one flake (its mesh stays valid) and its snow draw is skipped; from that draw
 //   the mod takes the camera and the game's map of what is under a roof.
 // - At swml.render.scene (the main view's image before the tonemap) the mod draws its own snow (snow_render.cpp), lit
-//   with the game's own sun, moon, ambient and fog values.
+//   with the game's own sun, moon, ambient and fog values, and by the lamps the game draws.
+// - While the game draws its surfaces (before it lights them) the mod paints settled snow on them, and before the flakes
+//   it draws what else is in the air (snow_extras.cpp). These never decide whether the flakes are drawn.
+// - The meshes the game draws from above for its own map of roofs are drawn once more into the mod's map of the ground,
+//   where everything that moves leaves tracks (snow_ground.cpp). Feet are followed through the characters' animation
+//   (snow_feet.cpp): where one comes down there are a print and the sound of a step in snow, and the game's own is silent.
 // Whenever the mod's snow can't be drawn for a while, or its renderer fails, the game's own snow comes back.
+#include "snow_clock.h"
+#include "snow_extras.h"
+#include "snow_feet.h"
 #include "snow_frame.h"
 #include "snow_gl.h"
+#include "snow_ground.h"
 #include "snow_light.h"
 #include "snow_render.h"
+#include "snow_state.h"
+#include "snow_steps.h"
 
 #include "game.h"
 #include "hooks.h"
@@ -22,7 +33,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <share.h>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace xmas {
 namespace {
@@ -32,6 +50,24 @@ using namespace gl;
 constexpr uintptr_t kSnowBuildFn = 0x1402c9530;   // the game's snow build
 constexpr uintptr_t kWeatherDrawFn = 0x140679060; // the game's weather particle draw
 constexpr uintptr_t kWeatherTickFn = 0x1402ca180; // the game's weather particle update (must be present)
+constexpr uintptr_t kSplashBindFn = 0x140679580;  // binds the rain splash shader: once per main view, surfaces drawn, not lit
+constexpr uintptr_t kPointLampFn = 0x140685980;   // draws one lamp that shines every way
+constexpr uintptr_t kSpotLampFn = 0x140686d10;    // draws one spot lamp
+
+constexpr uintptr_t kDepthPassFn = 0x1406db250;   // draws everything into a depth map: the roofs' first, then the shadows'
+constexpr uintptr_t kDepthMeshFn = 0x1409270e0;   // draws one mesh into a depth map
+constexpr uintptr_t kSkinMeshFn = 0x140676910;    // draws one character's mesh into a depth map
+constexpr uintptr_t kGlassMeshFn = 0x14068a650;   // draws one glass mesh into a view, after its surfaces (none in the shadow maps)
+constexpr uintptr_t kPlaySoundFn = 0x140288f70;   // plays a sound at a place
+// Draw one mesh into the surfaces (colour, normal, depth), each with a shader of its own.
+constexpr uintptr_t kSurfaceMeshFns[6] = {0x14067de50, 0x14067cc30, 0x14067f100, 0x14067f960, 0x14067e840, 0x140680220};
+
+// A mesh as the mesh function reads it: its buffers and how many indices it has.
+constexpr size_t kMeshCount = 0x5c, kMeshVertices = 0x60, kMeshIndices = 0x64;
+
+// A lamp as the two functions above read it (their code is checked whole, these offsets with it).
+constexpr size_t kPointColor = 0x20, kPointRange = 0x2c;
+constexpr size_t kSpotColor = 0x394, kSpotRange = 0x380;
 
 // The game's weather particle data.
 constexpr size_t kWind = 0x00;
@@ -50,6 +86,13 @@ struct Settings {
     Look look;
 };
 Settings g_set;
+FrameMarks g_marks([](const char* s) { swlog("%s", s); }); // where a frame's time goes (timings=1)
+struct GlassSeen {
+    int drawn = 0, taken = 0, frames = 0;  // the game's glass draws, those of the main view taken, frames with any
+    double nearest = 1e9, farthest = 0;   // of those taken, from the camera
+} g_glass_seen;
+
+SnowClock g_clock([](const char* s) { swlog("%s", s); });
 
 void load_settings(bool log)
 {
@@ -66,7 +109,35 @@ void load_settings(bool log)
     s.look.distant = num(L"distant_snow", 1, 0, 2);
     s.look.haze = num(L"haze", 1, 0, 2);
     s.look.wind = num(L"wind", 1, 0, 2);
+    // An on/off switch in the menu (true / false), a share 0..1 written by hand.
+    s.look.settled = [] {
+        std::wstring v;
+        if (swml2::setting(L"snow", L"settled_snow", v) != SWML_OK) return 1.0f;
+        if (_wcsicmp(v.c_str(), L"true") == 0 || _wcsicmp(v.c_str(), L"on") == 0) return 1.0f;
+        if (_wcsicmp(v.c_str(), L"false") == 0 || _wcsicmp(v.c_str(), L"off") == 0) return 0.0f;
+        wchar_t* end = nullptr;
+        const double n = wcstod(v.c_str(), &end);
+        return end != v.c_str() && !*end && n >= 0 && n <= 1 ? float(n) : 1.0f;
+    }();
+    s.look.lamps = num(L"lamp_light", 1, 0, 2);
+    s.look.halos = num(L"light_halos", 0, 0, 2);
+    s.look.drifting = num(L"ground_drift", 0, 0, 2);
+    s.look.veils = num(L"snow_veils", 1, 0, 2);
+    s.look.glitter = num(L"glitter", 1, 0, 2);
+    s.look.tracks = num(L"tracks", 1, 0, 1);
+    s.look.depth = num(L"snow_depth", 1, 0, 1);
+    s.look.refill = num(L"track_minutes", 60, 0, 1440);
+    s.look.steps = num(L"step_sounds", 1, 0, 2);
+    s.look.cover = num(L"cover_minutes", 12, 0.1, 240);
+    g_clock.on = swml2::boolean(L"snow", L"timings", false);
+    g_marks.on = g_clock.on;
+    if (g_marks.csv.empty()) g_marks.csv = std::wstring(log_dir()) + L"\\christmas_spirit_frames.csv";
+    if (!log && s.enabled != g_set.enabled) swlog("snow: the mod's snow switched %s in the settings", s.enabled ? "on" : "off");
     g_set = s;
+    if (log)
+        swlog("snow: settled snow %.2f, lamp light %.2f, halos %.2f, ground drift %.2f, veils %.2f, glitter %.2f, "
+              "tracks %.0f, depth %.2f, step sounds %.2f", s.look.settled, s.look.lamps, s.look.halos, s.look.drifting, s.look.veils,
+              s.look.glitter, s.look.tracks, s.look.depth, s.look.steps);
     if (log)
         swlog("snow: %s; amount %.2f, size %.2f, brightness %.2f, fall %.2f, flutter %.2f, sparkle %.2f, streaks %.2f, "
               "distant %.2f, haze %.2f, wind %.2f",
@@ -85,6 +156,8 @@ std::atomic<float> g_amount{0}, g_size{0};
 std::atomic<float> g_wind[3];
 std::atomic<void*> g_w{nullptr};      // the particle object of the last build (the menu and each world have their own)
 std::atomic<uint32_t> g_w_changes{0};
+std::atomic<uint64_t> g_build_ms{0};  // last build with snow in it
+std::atomic<uint32_t> g_falling{0};   // flakes the world has now, whatever is shown (its tick)
 
 struct Capture {
     bool valid = false;
@@ -94,6 +167,7 @@ struct Capture {
     GLint viewport[4] = {};
 };
 Capture g_cap;
+MainRoof g_roof;                // the roof map of the player's own view
 uint64_t g_last_capture_ms = 0; // last snow draw the hook saw
 uint64_t g_streak_ms = 0;       // when snow drawing started again after a pause
 std::atomic<uint64_t> g_drawn_ms{0}; // last frame the mod drew its snow
@@ -119,6 +193,7 @@ void __fastcall build_detour(void* w, void* resources, void* right, void* up)
     void* res = at<void*>(w, kSnowMesh);
     g_snow_mesh.store(res ? at<void*>(res, 8) : nullptr, std::memory_order_relaxed);
     g_builds.fetch_add(1, std::memory_order_relaxed);
+    if (count) g_build_ms.store(GetTickCount64(), std::memory_order_relaxed);
     if (!g_active.load(std::memory_order_relaxed) || count == 0) {
         if (g_skip.load(std::memory_order_relaxed) > 0) g_skip.fetch_sub(1, std::memory_order_relaxed);
         return g_orig_build(w, resources, right, up);
@@ -165,6 +240,7 @@ void capture_draw(void* target, const float* world)
         if (tex && glIsTexture(tex)) {
             cap.weather_tex = tex;
             cap.has_weather = true;
+            g_roof.snow(tex);
         }
     }
     glGetIntegerv(VIEWPORT, cap.viewport);
@@ -179,6 +255,721 @@ void __fastcall draw_detour(void* material, void* mesh, uint64_t first, int coun
         if (g_skip.load(std::memory_order_relaxed) > 0) return; // the mod draws the snow (this mesh is shrunk)
     }
     g_orig_draw(material, mesh, first, count, target, world);
+}
+
+// --- settled snow and lamps (the game's GL thread) -------------------------------------------------------------------
+Extras g_extras([](const char* s) { swlog("%s", s); });
+GroundMap g_ground([](const char* s) { swlog("%s", s); });
+// The main view as the splash shader gets it, every frame, snow or not.
+struct View {
+    bool valid = false;
+    float vp[16] = {}, roof[16] = {};
+};
+View g_view;
+// The view the player looks through: the last one before the scene event. Screens and helmets have views of their own, of any
+// size; the map follows only this one.
+struct Looking {
+    V3 eye;
+    float row3[3] = {};
+    bool valid = false;
+};
+Looking g_main, g_looked;
+int g_without_main = 0;                // scene events since the main view was last recognised
+bool g_framed = false;                 // ... since the last scene event
+int g_normals_at = -1;                 // the draw buffer the normals are in
+struct { int views = 0, frames = 0, main = 0, marked = 0, meshes = 0; } g_seen; // for the log
+int g_views_drawn = 0, g_main_drawn = 0;                                        // ... since the start
+uint32_t g_scene_w = 0, g_scene_h = 0; // the main view's size (other views: vehicle camera screens)
+V3 g_offset;                           // graphics space minus the world
+bool g_have_offset = false;
+bool g_light_offset = false;           // the light pass agrees on it (seen while it snowed)
+Settled g_settled;
+V3 g_settled_eye;
+double g_settled_at = 0;
+int g_jump_frames = 0;
+std::vector<GameLamp> g_lamps;         // this view's lamps so far
+bool g_collect_lamps = false;
+bool g_no_weather = false;             // the workbench and the like
+
+Frame g_lit;                           // the light of the last frame (the surfaces are painted before the light is known)
+
+// The meshes of the roof map's pass, recorded as the game draws them.
+std::vector<MeshDraw> g_draws;
+std::vector<MeshDraw> g_wide;          // ... and of the shadow maps', once in a while
+std::vector<SkinDraw> g_skins;         // the characters of the roof map's pass
+std::vector<MeshDraw> g_glass;         // the main view's glass, this frame (for the far map: the shadow maps have none)
+MainGlass g_main_glass;
+int g_wide_part = -1;                  // which of them; -1: none now
+enum class Recording { off, pass, after } g_recording = Recording::off;
+bool g_recorded = false;               // g_draws and g_skins are of the view being drawn
+void* g_after_material = nullptr;
+constexpr size_t kMostDraws = 8192;
+
+// Footprints for the next frame, and who stepped where last.
+std::mutex g_feet_lock;
+std::vector<Footprint> g_feet;
+struct Walker {                        // someone whose feet aren't known: by the game's own steps
+    V3 at;
+    uint64_t ms = 0;
+    float side = 1;
+};
+std::vector<Walker> g_walkers;
+std::vector<FootTracker::Place> g_followed; // those whose feet are (g_feet_lock)
+FootTracker g_tracker;
+struct KnownSoles {
+    int bytes = 0;
+    Soles soles;
+};
+std::unordered_map<uint64_t, KnownSoles> g_soles; // by vertex buffer and number of indices
+V3 g_ear, g_ear_right{1, 0, 0};        // the camera, for the steps' sound
+std::atomic<float> g_sound_volume{0.3f}; // the game's own sliders
+std::atomic<float> g_lying{0};         // settled snow, for the game's threads
+StepPlayer g_steps([](const char* s) { swlog("%s", s); });
+
+double seconds()
+{
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return double(c.QuadPart) / double(f.QuadPart);
+}
+
+void step_settled(V3 eye, bool fresh)
+{
+    const double now = seconds(), dt = now - g_settled_at;
+    if (g_settled_at <= 0 || fresh) {    // a world just loaded
+        g_settled = Settled{};
+        g_settled_eye = eye;
+    }
+    const double passed = g_settled_at > 0 && !fresh ? std::clamp(dt, 0.0, 900.0) : 0.0; // (it goes on snowing behind a menu)
+    g_settled_at = now;
+    const double moved = len(eye - g_settled_eye);
+    if (moved > 300) {                   // a teleport once it lasts; a frame or two is the renderer shifting its origin
+        if (++g_jump_frames < 10) return;
+        g_settled.elsewhere();
+    }
+    g_jump_frames = 0;
+    const bool snowing = GetTickCount64() - g_build_ms.load(std::memory_order_relaxed) < 1000;
+    g_settled.step(passed, snowing ? g_amount.load(std::memory_order_relaxed) : 0.0, moved > 300 ? 0.0 : moved, g_set.look.cover);
+    g_settled_eye = eye;
+}
+
+// The game's map of roofs is what is bound to draw into.
+bool roof_map_bound()
+{
+    GLint framebuffer = 0, name = 0;
+    glGetIntegerv(DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+    if (framebuffer <= 0 || !g_roof.map()) return false;
+    glGetFramebufferAttachmentParameteriv(DRAW_FRAMEBUFFER, DEPTH_ATTACHMENT, ATTACHMENT_OBJECT_NAME, &name);
+    return GLuint(name) == g_roof.map();
+}
+
+// The world in view is one without weather though it snows: the workbench, the character screen. No snow there. (The snow
+// draw also pauses for a few frames in the world itself.)
+bool no_weather_here(V3 eye)
+{
+    const uint64_t now = GetTickCount64();
+    const bool shown = now - g_last_capture_ms < 400;
+    if (shown) return false;
+    return g_falling.load(std::memory_order_relaxed) > 0 || (g_ground.land() < 0.02f && !g_ground.high_up(eye)); // (from high up there is no ground in the map either)
+}
+
+// Another world since the last call (each has a particle object of its own, the menu too): its tracks are none of this one's.
+std::atomic<bool> g_world_left{false};
+bool world_changed()
+{
+    static void* ours = nullptr;
+    static uint64_t seen = 0;
+    const uint64_t now = GetTickCount64();
+    void* const w = g_w.load(std::memory_order_relaxed);
+    if (!ours) ours = w;
+    if (w == ours) seen = now;
+    const bool other = w != ours && now - seen > 1500; // (not just for a moment)
+    if (other) ours = w, seen = now;
+    return g_world_left.exchange(false, std::memory_order_relaxed) || other;
+}
+
+// Where steps are heard from: the camera of the player's own view, in every frame, whether any snow falls or not.
+void listen(V3 eye, const double* vp)
+{
+    const V3 side = {el(vp, 0, 0), 0, el(vp, 0, 2)};
+    std::lock_guard guard(g_feet_lock);
+    g_ear = eye;
+    if (len(side) > 1e-6) g_ear_right = side * (1.0 / len(side));
+}
+
+void step_sound(V3 at, float force)
+{
+    V3 ear, right;
+    {
+        std::lock_guard guard(g_feet_lock);
+        ear = g_ear, right = g_ear_right;
+    }
+    float l = 0, r = 0;
+    place_step(at, ear, right, l, r);
+    const float volume = g_sound_volume.load(std::memory_order_relaxed) * g_set.look.steps * force;
+    g_steps.play(l * volume, r * volume);
+}
+
+void press(const Plant& p, float apart)
+{
+    Footprint f;
+    f.at = p.at, f.forward[0] = p.forward[0], f.forward[1] = p.forward[1], f.side = p.side;
+    f.length = p.length, f.width = p.width, f.apart = apart;
+    std::lock_guard guard(g_feet_lock);
+    if (g_feet.size() < 64) g_feet.push_back(f);
+}
+
+// The soles in a character's mesh: looked for once, in its vertices.
+const Soles* soles_of(const SkinDraw& d, int indices)
+{
+    static int reads = 0;
+    const uint64_t key = uint64_t(d.vertices) << 32 | uint32_t(indices);
+    const auto known = g_soles.find(key);
+    if (known != g_soles.end()) return &known->second.soles;
+    if (++reads % 2) return nullptr; // at most every other time: a read waits for the GPU
+    KnownSoles k;
+    glBindBuffer(ARRAY_BUFFER, d.vertices);
+    glGetBufferParameteriv(ARRAY_BUFFER, BUFFER_SIZE, &k.bytes);
+    if (k.bytes >= 52 * 24 && k.bytes <= 8 << 20) {
+        std::vector<uint8_t> data(static_cast<size_t>(k.bytes));
+        glGetBufferSubData(ARRAY_BUFFER, 0, k.bytes, data.data());
+        k.soles = find_soles(data.data(), data.size() / 52);
+        if (k.soles.found) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                swlog("snow: feet found: soles %.2f x %.2f m", k.soles.foot[0].length, k.soles.foot[0].width);
+            }
+        }
+    }
+    return &(g_soles[key] = k).soles;
+}
+
+// The tracks' log (the `timings` setting): christmas_spirit_tracks.csv in the logs' folder, four times a second, one row for the
+// frames since the last (F) and one for each wheel (W) and the lowest of what doesn't roll (S), with why it leaves a track or not.
+void log_tracks(V3 eye, double lying)
+{
+    static FILE* file = nullptr;
+    static bool failed = false;
+    static double last = 0, frame_at = 0, slowest = 0;
+    static int frames = 0, views = 0, mains = 0;
+    static size_t written = 0;
+    static std::unordered_map<std::string, int> whys; // for the log, every ten seconds
+    static double said = 0;
+    const double now = seconds();
+    if (frame_at > 0) slowest = std::max(slowest, (now - frame_at) * 1000), ++frames;
+    frame_at = now;
+    if (!g_clock.on || failed || now - last < 0.25 || written > (64u << 20)) return;
+    if (!file) {
+        const std::wstring path = std::wstring(log_dir()) + L"\\christmas_spirit_tracks.csv";
+        file = _wfsopen(path.c_str(), L"w", _SH_DENYWR); // (may be read while the game runs)
+        if (!file) {
+            failed = true;
+            swlog("snow: the tracks' log can't be written");
+            return;
+        }
+        fputs("#F,time,frames,avg_ms,worst_ms,views,main_views,map_gpu,surface_gpu,air_gpu,flakes_gpu,map_cpu,snow,land,map_off,meshes,stand,move,wheels,scrape,slow,turning,"
+              "map_frames,shifts,redraws,jumps,presses,fresh,eye_x,eye_y,eye_z\n"
+              "#W or S,time,mesh,x,y,z,speed,spin,rolled,mover,roller,rolling,scrapes,ground,gap_cm,track,behind,why\n"
+              "#K,time,mesh,instances,x,y,z,speed,spin,rolled,dragged,became\n", file);
+        swlog("snow: the tracks' log is christmas_spirit_tracks.csv in the logs' folder");
+    }
+    TrackReport r;
+    g_ground.report(g_draws, g_offset, eye, r);
+    double gpu[SnowClock::kParts], cpu[SnowClock::kParts];
+    g_clock.take(gpu, cpu);
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char time[24];
+    snprintf(time, sizeof time, "%02d:%02d:%02d.%03d", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    int n = fprintf(file, "F,%s,%d,%.2f,%.1f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f\n", time, frames,
+                    frames ? (now - last) * 1000 / frames : 0.0, slowest, g_views_drawn - views, g_main_drawn - mains, gpu[0], gpu[1], gpu[2], gpu[3], cpu[0], lying, r.land, r.map_off,
+                    r.meshes, r.stand, r.move, r.wheels, r.scrape, r.slow, r.turning, r.frames, r.shifts, r.redraws, r.jumps, r.presses, r.fresh, eye.x, eye.y, eye.z);
+    for (const TrackReport::Part& p : r.parts) {
+        n += fprintf(file, "%c,%s,%u,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%d,%.1f,%.2f,%.2f,%s\n", p.wheel ? 'W' : 'S', time, p.mesh, p.at.x, p.at.y, p.at.z, p.speed, p.spin, p.rolled,
+                     p.mover, p.roller, p.rolling, p.scrapes, p.ground, p.gap * 100, p.track, p.behind, p.why);
+        if (p.speed > 0.2) ++whys[std::string(p.wheel ? "wheels: " : "lowest: ") + p.why];
+    }
+    for (const Movers::Change& k : r.changes)
+        n += fprintf(file, "K,%s,%u,%zu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%s\n", time, k.mesh, k.count, k.at.x, k.at.y, k.at.z, k.speed, k.spin, k.rolled, k.dragged, k.to);
+    if (n > 0) written += size_t(n);
+    last = now, frames = 0, slowest = 0, views = g_views_drawn, mains = g_main_drawn;
+    if (now - said > 10) {
+        said = now;
+        fflush(file);
+        std::string text;
+        for (const auto& [why, count] : whys) text += (text.empty() ? "" : ", ") + why + " x" + std::to_string(count);
+        if (!text.empty()) swlog("snow: tracks in the last 10 s: %s", text.c_str());
+        whys.clear();
+    }
+}
+
+void follow_feet(V3 eye, double dt)
+{
+    if (g_soles.size() > 256) g_soles.clear(); // (here: what soles_of gives points into it)
+    std::vector<const Soles*> soles;
+    for (const SkinDraw& d : g_skins) soles.push_back(soles_of(d, d.indices));
+    static std::vector<Plant> plants;
+    plants.clear();
+    g_tracker.step(g_skins, soles, g_offset, dt, [](V3 at, double& y) { return g_ground.height(at, y); }, plants);
+    {
+        std::lock_guard guard(g_feet_lock);
+        g_followed = g_tracker.places();
+    }
+    const bool snow = g_lying.load(std::memory_order_relaxed) >= 0.15f;
+    if (g_clock.on) {
+        static uint64_t said = 0;
+        static size_t steps = 0;
+        static double farthest = 0; // of those on foot near the camera, from where they are heard
+        steps += plants.size();
+        for (const Plant& p : plants)
+            if (len(p.at - eye) < 12) {
+                std::lock_guard guard(g_feet_lock);
+                farthest = std::max(farthest, len(p.at - g_ear));
+            }
+        if (const uint64_t now = GetTickCount64(); now - said > 10000) {
+            said = now;
+            const GroundMap::Around a = g_ground.around();
+            swlog("snow: views %d, %d of them the main one; marked as moving %d of %d meshes drawn", g_seen.views, g_seen.main, g_seen.marked, g_seen.meshes);
+            g_seen = {0, g_seen.frames, 0, 0, 0}; // (frames go on counting)
+            swlog("snow: glass: %d glass draws by the game, %d of the main view taken in %d frames (%.0f to %.0f m away); for the far map %d offered, "
+                  "%d of their part drawn; %d far maps made",
+                  g_glass_seen.drawn, g_glass_seen.taken, g_glass_seen.frames, g_glass_seen.taken ? g_glass_seen.nearest : 0.0, g_glass_seen.farthest,
+                  g_ground.glass_offered, g_ground.glass_drawn, g_ground.far_made);
+            g_glass_seen = {}, g_ground.glass_offered = g_ground.glass_drawn = g_ground.far_made = 0;
+            swlog("snow: %zu meshes around, %zu move, %zu of them wheels, %zu scrape; %zu people (%zu by their body), %zu steps (heard from up to %.1f m); %zu tiles of tracks kept",
+                  a.meshes, a.movers, a.wheels, a.scraping, g_tracker.places().size(), g_tracker.by_body(), steps, farthest, g_ground.kept_tiles());
+            steps = 0, farthest = 0;
+        }
+    }
+    for (size_t i = 0; i < plants.size() && snow; ++i) {
+        const Plant& p = plants[i];
+        if (len(p.at - eye) > 34 || !g_ground.open_ground(p.at + V3{0, 0.1, 0}) || g_ground.cleared(p.at)) continue;
+        press(p, 0);
+        // Both feet at once (a landing) are one sound, a little louder.
+        const bool both = i + 1 < plants.size() && len(plants[i + 1].at - p.at) < 0.9;
+        if (both) press(plants[i + 1], 0);
+        const float force = both ? std::max(p.force, plants[i + 1].force) : p.force;
+        if (force > 0) step_sound(p.at, both ? std::min(force * 1.25f, 1.7f) : force);
+        if (both) ++i;
+    }
+}
+
+// A main view's surfaces are drawn, its lights come next: the splash shader is current, the surfaces are the target.
+void surfaces_drawn()
+{
+    static const bool gl_ok = gl::load(nullptr);
+    g_collect_lamps = false;
+    g_recording = Recording::off;
+    g_wide_part = -1;
+    g_main_glass.surfaces(false);
+    const bool recorded = std::exchange(g_recorded, false);
+    if (!gl_ok || g_failed.load(std::memory_order_relaxed) || !g_set.enabled) return g_roof.surfaces(false);
+    GLint program = 0, viewport[4] = {};
+    glGetIntegerv(CURRENT_PROGRAM, &program);
+    glGetIntegerv(VIEWPORT, viewport);
+    if (program <= 0) return g_roof.surfaces(false);
+    const bool full_size = g_scene_w && uint32_t(viewport[2]) == g_scene_w && uint32_t(viewport[3]) == g_scene_h;
+    View v;
+    if (!read_splash_program(GLuint(program), v.vp, v.roof)) return g_roof.surfaces(false);
+    v.valid = true;
+    auto ours = [&] {
+        g_collect_lamps = true;
+        g_lamps.clear();
+        g_view = v;
+    };
+    if (!g_have_offset) {
+        g_roof.surfaces(full_size && !g_framed);
+        if (full_size) ours();
+        return;
+    }
+    double vp[16];
+    to_double(v.vp, vp);
+    SettleFrame f;
+    f.view = g_lit;
+    V3 cam_g;
+    if (!set_camera(f.view, vp, nullptr, cam_g)) return g_roof.surfaces(false);
+    const V3 eye = cam_g - g_offset;
+    ++g_seen.views, ++g_views_drawn;
+    bool main_view = full_size && !g_framed;
+    if (full_size) {
+        const float* a = f.view.row3;
+        const float* b = g_main.row3;
+        if (main_view && g_main.valid && g_without_main < 3) main_view = len(eye - g_main.eye) < 4 && a[0] * b[0] + a[1] * b[1] + a[2] * b[2] > 0.7f;
+        g_looked.eye = eye, std::copy_n(a, 3, g_looked.row3), g_looked.valid = true;
+    }
+    g_roof.surfaces(main_view);
+    struct SettledMark {
+        bool main;
+        ~SettledMark()
+        {
+            if (main) g_marks.mark(FrameMarks::settled);
+        }
+    } settled_mark{main_view};
+    if (main_view) g_marks.mark(FrameMarks::surfaces);
+    // Meshes are only drawn again in the frame they were recorded in: a world left behind has taken its own with it.
+    if (main_view && !recorded) g_draws.clear(), g_skins.clear();
+    if (main_view) ours(), g_framed = true, ++g_seen.main, ++g_main_drawn;
+    else g_wide.clear(); // (another view's shadow maps)
+    if (!full_size) g_cap.valid = false; // (and its snow: not for the player's next picture)
+    if (main_view) listen(eye, vp);
+    g_no_weather = no_weather_here(eye);
+    if (g_no_weather) {
+        g_lying.store(0, std::memory_order_relaxed);
+        return;
+    }
+    const bool fresh = main_view && world_changed();
+    if (main_view) step_settled(eye, fresh);
+    if (fresh) g_ground.new_world();
+    const float level = float(g_settled.lying()) * g_set.look.settled;
+    g_lying.store(level, std::memory_order_relaxed);
+    Surfaces s;
+    if (level <= 0.004f || !g_extras.surfaces(s)) return;
+    g_normals_at = s.normal_at;
+
+    const SavedState saved;
+    if (main_view) {
+        static double last = 0;
+        const double now = seconds(), dt = std::clamp(now - last, 0.0, 0.25);
+        last = now;
+        std::vector<Footprint> feet;
+        {
+            std::lock_guard guard(g_feet_lock);
+            feet.swap(g_feet);
+        }
+        if (g_set.look.tracks <= 0) feet.clear();
+        static double without = 0;
+        static bool logged = false;
+        without = g_draws.empty() ? without + dt : 0;
+        if (without > 5 && !logged) {
+            logged = true;
+            swlog("snow: the game drew nothing from above for 5 s: no settled snow until it does");
+        }
+        const double refill = g_set.look.refill > 0 ? g_amount.load(std::memory_order_relaxed) / (g_set.look.refill * 60.0) : 0;
+        if (g_settled.thawed()) g_ground.melt(), g_settled.melted = g_settled.was = 0;
+        const SnowClock::Span clock(g_clock, SnowClock::map);
+        g_ground.frame(g_draws, g_wide, eye, g_offset, g_extras.noise(), level, dt, refill, feet,
+                           g_set.look.tracks > 0);
+        g_wide.clear();
+        g_glass.clear();
+        g_main_glass.surfaces(true); // its glass comes next
+        follow_feet(eye, dt);
+        log_tracks(eye, level);
+    }
+    f.map = g_ground.view(eye);
+    f.world[0] = float(wrap(eye.x, 1024)), f.world[1] = float(eye.y), f.world[2] = float(wrap(eye.z, 1024));
+    f.settled = level;
+    f.depth = g_set.look.depth;
+    f.main_view = main_view;
+    // Everyone near: no snow on them.
+    for (const SkinDraw& d : g_skins) {
+        const Soles* known = soles_of(d, d.indices);
+        if (!known || !known->sampled || f.people.size() >= SettleFrame::kPeople) continue;
+        SettleFrame::Person p;
+        V3 at[Soles::kSkin], middle;
+        for (int i = 0; i < Soles::kSkin; ++i) at[i] = skin_point(d, known->skin[i], g_offset) - eye, middle = middle + at[i] * (1.0 / Soles::kSkin);
+        double reach = 0;
+        for (int i = 0; i < Soles::kSkin; ++i) {
+            p.at[i][0] = float(at[i].x), p.at[i][1] = float(at[i].y), p.at[i][2] = float(at[i].z);
+            reach = std::max(reach, len(at[i] - middle));
+        }
+        if (!(reach < 3) || len(middle) > 60) continue;
+        p.around[0] = float(middle.x), p.around[1] = float(middle.y), p.around[2] = float(middle.z), p.around[3] = float(reach + SettleFrame::kSkinReach);
+        f.people.push_back(p);
+    }
+    const SnowClock::Span clock(g_clock, SnowClock::surface);
+    g_extras.settle(s, f);
+}
+
+using DepthPass_t = void(__fastcall*)(void*, void*, void*, void*, void*, void*, void*, void*, int, char);
+using DepthMesh_t = void(__fastcall*)(void*, void*, uint64_t, int, float*);
+using SkinMesh_t = void(__fastcall*)(void*, void*, uint64_t, int, float*, float*, int);
+using GlassMesh_t = void(__fastcall*)(void*, void*, uint64_t, int, float*, uint64_t); // (last: its colour, four bytes)
+GlassMesh_t g_orig_glass = nullptr;
+using PlaySound_t = void*(__fastcall*)(void*, void*, void*, double*, float, float, float, float, float, char, char);
+DepthPass_t g_orig_pass = nullptr;
+DepthMesh_t g_orig_mesh = nullptr;
+PlaySound_t g_orig_play = nullptr;
+SkinMesh_t g_orig_skin = nullptr;
+using WeatherTick_t = void(__fastcall*)(void*, void*);
+WeatherTick_t g_orig_tick = nullptr;
+
+void __fastcall weather_tick_detour(void* w, void* camera)
+{
+    g_orig_tick(w, camera);
+    // (the menu has a world of its own: only the one last drawn)
+    static std::atomic<uint64_t> ticked{0};
+    const uint64_t now = GetTickCount64();
+    void* const ours = g_w.load(std::memory_order_relaxed);
+    if (w && w == ours) {
+        g_falling.store(at<uint32_t>(w, kSnowCount), std::memory_order_relaxed);
+        ticked.store(now, std::memory_order_relaxed);
+    } else if (w && ours && ticked.load(std::memory_order_relaxed) && now - ticked.load(std::memory_order_relaxed) > 3000) {
+        // The world last seen stands still and another runs: the next one may get the same place in memory.
+        ticked.store(0, std::memory_order_relaxed);
+        g_world_left.store(true, std::memory_order_relaxed);
+    }
+}
+
+void __fastcall depth_pass_detour(void* a, void* b, void* c, void* d, void* e, void* scene, void* g, void* h, int lod, char flag)
+{
+    g_recording = Recording::off;
+    const bool wanted = g_roof.map() && g_set.enabled && (g_settled.level > 0 || g_amount.load(std::memory_order_relaxed) > 0);
+    if (wanted && roof_map_bound()) {
+        g_marks.mark(FrameMarks::roof);
+        g_draws.clear();
+        g_skins.clear();
+        g_wide.clear();
+        g_recording = Recording::pass;
+        g_recorded = true;
+    } else if (wanted && g_ground.wide_part() >= 0) { // a shadow map
+        g_wide_part = g_ground.wide_part();
+        if (g_wide.empty()) g_wide.emplace_back(); // (seen, even if this part of the meshes is none)
+    }
+    g_orig_pass(a, b, c, d, e, scene, g, h, lod, flag);
+    g_wide_part = -1;
+    if (g_recording == Recording::pass) {
+        g_recording = Recording::after; // the rest of the roof map's meshes follow one by one
+        g_after_material = nullptr;
+    }
+}
+
+void __fastcall skin_mesh_detour(void* material, void* mesh, uint64_t first, int count, float* world, float* bones, int bone_count)
+{
+    if (g_recording == Recording::pass && mesh && world && bones && bone_count > 0 && bone_count <= 64 && g_skins.size() < 64) {
+        SkinDraw d;
+        d.vertices = at<uint32_t>(mesh, kMeshVertices);
+        d.indices = count ? count : at<int>(mesh, kMeshCount);
+        std::memcpy(d.world, world, sizeof d.world);
+        bool twice = false; // the pass draws each character two times
+        for (const SkinDraw& o : g_skins) twice = twice || (o.vertices == d.vertices && std::memcmp(o.world, d.world, sizeof d.world) == 0);
+        if (!twice) {
+            d.bones.assign(bones, bones + size_t(bone_count) * 16);
+            g_skins.push_back(std::move(d));
+        }
+    }
+    g_orig_skin(material, mesh, first, count, world, bones, bone_count);
+}
+
+// What moves is marked while the game draws it into the surfaces: the normals' alpha, the light factor, becomes a hair less than
+// one. The surface shader leaves those alone.
+constexpr float kMark = 0.9941f;
+
+class Mark {
+public:
+    Mark(void* material, void* mesh)
+    {
+        if (g_normals_at < 0 || g_normals_at > 7 || !mesh || g_lying.load(std::memory_order_relaxed) <= 0) return;
+        ++g_seen.meshes;
+        if (!g_ground.moves_with(at<uint32_t>(mesh, kMeshVertices))) return;
+        // The game's own blending, asked for once per list of meshes (each begins with its material).
+        if (material != material_ || frame_ != g_seen.frames) {
+            material_ = material, frame_ = g_seen.frames;
+            for (int i = 0; i < 6; ++i) glGetIntegerv(kBlend[i], &was_[i]);
+            blending_ = glIsEnabledi(BLEND, GLuint(g_normals_at));
+        }
+        if (blending_) return;
+        ++g_seen.marked;
+        glBlendColor(0, 0, 0, kMark);
+        glBlendEquationSeparate(FUNC_ADD, FUNC_ADD);
+        glBlendFuncSeparate(ONE, ZERO, CONSTANT_ALPHA, ZERO);
+        glEnablei(BLEND, GLuint(g_normals_at));
+        on_ = true;
+    }
+    ~Mark()
+    {
+        if (!on_) return;
+        glDisablei(BLEND, GLuint(g_normals_at));
+        glBlendFuncSeparate(GLenum(was_[0]), GLenum(was_[1]), GLenum(was_[2]), GLenum(was_[3]));
+        glBlendEquationSeparate(GLenum(was_[4]), GLenum(was_[5]));
+    }
+    Mark(const Mark&) = delete;
+    Mark& operator=(const Mark&) = delete;
+
+private:
+    static constexpr GLenum kBlend[6] = {BLEND_SRC_RGB, BLEND_DST_RGB, BLEND_SRC_ALPHA, BLEND_DST_ALPHA, BLEND_EQUATION_RGB, BLEND_EQUATION_ALPHA};
+    static inline GLint was_[6] = {};
+    static inline void* material_ = nullptr;
+    static inline int frame_ = -1;
+    static inline bool blending_ = false;
+    bool on_ = false;
+};
+
+// (pointers and whole numbers only: passed on as they came, in as many slots as the longest of them takes)
+using SurfaceMesh_t = void(__fastcall*)(void*, void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+SurfaceMesh_t g_orig_surface[6] = {};
+
+template <int N>
+void __fastcall surface_mesh_detour(void* material, void* mesh, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g,
+                                    uint64_t h, uint64_t i, uint64_t j, uint64_t k, uint64_t l, uint64_t m, uint64_t n, uint64_t o)
+{
+    const Mark mark(material, mesh);
+    g_orig_surface[N](material, mesh, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o);
+}
+
+void __fastcall depth_mesh_detour(void* material, void* mesh, uint64_t first, int count, float* world)
+{
+    if (g_wide_part >= 0 && mesh && world && g_wide.size() < kMostDraws) {
+        MeshDraw d;
+        d.vertices = at<uint32_t>(mesh, kMeshVertices), d.indices = at<uint32_t>(mesh, kMeshIndices);
+        d.first = int(uint32_t(first)), d.count = count ? count : at<int>(mesh, kMeshCount);
+        std::memcpy(d.world, world, sizeof d.world);
+        if (GroundMap::part_of(d) == g_wide_part) g_wide.push_back(d);
+    }
+    if (g_recording != Recording::off) {
+        if (g_recording == Recording::after && material != g_after_material) {
+            g_after_material = material;
+            if (!roof_map_bound()) g_recording = Recording::off;
+        }
+        if (g_recording != Recording::off && mesh && world && g_draws.size() < kMostDraws) {
+            MeshDraw d;
+            d.vertices = at<uint32_t>(mesh, kMeshVertices), d.indices = at<uint32_t>(mesh, kMeshIndices);
+            d.first = int(uint32_t(first)), d.count = count ? count : at<int>(mesh, kMeshCount);
+            std::memcpy(d.world, world, sizeof d.world);
+            g_draws.push_back(d);
+        }
+    }
+    g_orig_mesh(material, mesh, first, count, world);
+}
+
+// The game draws glass (roof panels, windows) after the view's surfaces: kept for the far map, which the shadow maps feed, and
+// they never have glass. The roof map has it, so up close the snow map knows it anyway.
+void __fastcall glass_mesh_detour(void* renderer, void* mesh, uint64_t first, int count, float* world, uint64_t colour)
+{
+    ++g_glass_seen.drawn;
+    if (g_main_glass.taking() && mesh && world && g_glass.size() < kMostDraws) {
+        ++g_glass_seen.taken;
+        MeshDraw d;
+        d.vertices = at<uint32_t>(mesh, kMeshVertices), d.indices = at<uint32_t>(mesh, kMeshIndices);
+        d.first = int(uint32_t(first)), d.count = count ? count : at<int>(mesh, kMeshCount);
+        std::memcpy(d.world, world, sizeof d.world);
+        g_glass.push_back(d);
+    }
+    g_orig_glass(renderer, mesh, first, count, world, colour);
+}
+
+// The game plays a step here. True when it belongs in snow: then the game's own is silent. Whoever's feet are followed has
+// their steps from there; for anyone else this is the step.
+bool step_in_snow(V3 at)
+{
+    if (g_failed.load(std::memory_order_relaxed) || !g_set.enabled || g_lying.load(std::memory_order_relaxed) < 0.15f) return false;
+    if (!g_ground.open_ground(at)) return false;
+    const bool bare = g_ground.cleared(at);
+    const uint64_t now = GetTickCount64();
+    Plant p;
+    {
+        std::lock_guard guard(g_feet_lock);
+        for (const FootTracker::Place& f : g_followed) {
+            const V3 d = f.at - at;
+            // (on a deck over the snow the step is the game's own)
+            if (d.x * d.x + d.z * d.z < 1.5 * 1.5 && std::fabs(d.y) < 2.5) return f.down && g_set.look.steps > 0 && g_steps.ready() && !g_ground.cleared(f.at);
+        }
+        Walker* who = nullptr;
+        double nearest = 2.8;
+        for (Walker& w : g_walkers) {
+            const double d = len(at - w.at);
+            if (now - w.ms < 4000 && d < nearest) nearest = d, who = &w;
+        }
+        p.at = at;
+        V3 ahead = {-g_ear_right.z, 0, g_ear_right.x}; // the first step: the way the camera looks
+        if (who && nearest > 0.12) ahead = at - who->at;
+        const double flat = std::sqrt(ahead.x * ahead.x + ahead.z * ahead.z);
+        if (flat > 1e-6) p.forward[0] = float(ahead.x / flat), p.forward[1] = float(ahead.z / flat);
+        if (!who) {
+            if (g_walkers.size() >= 64) g_walkers.erase(g_walkers.begin());
+            who = &g_walkers.emplace_back();
+        }
+        p.side = who->side = -who->side;
+        who->at = at, who->ms = now;
+    }
+    if (bare) return false; // the game's own step
+    press(p, 0.09f);
+    if (g_set.look.steps <= 0) return false; // prints only: the game's own step is heard
+    step_sound(at, 1);
+    return g_steps.ready();
+}
+
+bool is_footstep(const void* sound)
+{
+    static constexpr char kFolder[] = "audio/footsteps/";
+    const auto* name = *static_cast<const char* const*>(sound);
+    const uint32_t length = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(sound) + 8);
+    return name && length > sizeof kFolder && length < 260 && std::memcmp(name, kFolder, sizeof kFolder - 1) == 0;
+}
+
+void* __fastcall play_sound_detour(void* manager, void* out, void* sound, double* pos, float near_by, float far_off, float volume,
+                                   float start, float pitch, char loop, char flag)
+{
+    if (sound && pos && is_footstep(sound) && step_in_snow({pos[0], pos[1], pos[2]})) volume = 0; // the step in snow instead
+    return g_orig_play(manager, out, sound, pos, near_by, far_off, volume, start, pitch, loop, flag);
+}
+
+// The game's volume sliders (its settings file), looked at again when it changes.
+void read_volume()
+{
+    static uint64_t seen = 0;
+    wchar_t folder[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"APPDATA", folder, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    const std::wstring path = std::wstring(folder) + L"\\Stormworks\\save.xml";
+    WIN32_FILE_ATTRIBUTE_DATA info = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) return;
+    const uint64_t stamp = uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32 | info.ftLastWriteTime.dwLowDateTime;
+    if (stamp == seen || info.nFileSizeHigh || info.nFileSizeLow > 8u << 20) return;
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    std::string text(info.nFileSizeLow, '\0');
+    DWORD got = 0;
+    const bool ok = ReadFile(file, text.data(), DWORD(text.size()), &got, nullptr) != 0;
+    CloseHandle(file);
+    if (!ok) return;
+    text.resize(got);
+    auto value = [&](const char* name, float otherwise) {
+        const size_t at = text.find(std::string(name) + "=\"");
+        return at == std::string::npos ? otherwise : std::clamp(float(std::atof(text.c_str() + at + std::strlen(name) + 2)), 0.0f, 1.0f);
+    };
+    g_sound_volume.store(value("volume_master", 1) * value("volume_sounds", 1), std::memory_order_relaxed);
+    seen = stamp;
+}
+
+using SplashBind_t = void(__fastcall*)(void*, void*, void*, void*, void*, void*);
+using PointLamp_t = void(__fastcall*)(void*, void*, void*, float*, void*);
+using SpotLamp_t = void(__fastcall*)(void*, void*, float*, void*, float*);
+SplashBind_t g_orig_splash = nullptr;
+PointLamp_t g_orig_point = nullptr;
+SpotLamp_t g_orig_spot = nullptr;
+
+void __fastcall splash_detour(void* material, void* camera, void* prev, void* next, void* roof_camera, void* color)
+{
+    g_orig_splash(material, camera, prev, next, roof_camera, color);
+    surfaces_drawn();
+}
+
+constexpr size_t kMostLamps = 4096;
+void __fastcall point_lamp_detour(void* material, void* mesh, void* world, float* pos, void* lamp)
+{
+    if (g_collect_lamps && pos && lamp && g_lamps.size() < kMostLamps) {
+        GameLamp l;
+        for (int k = 0; k < 3; ++k) l.pos[k] = pos[k], l.color[k] = at<float>(lamp, kPointColor + 4 * k);
+        l.range = at<float>(lamp, kPointRange);
+        g_lamps.push_back(l);
+    }
+    g_orig_point(material, mesh, world, pos, lamp);
+}
+
+void __fastcall spot_lamp_detour(void* material, void* mesh, float* world, void* lamp, float* beam)
+{
+    if (g_collect_lamps && world && lamp && beam && g_lamps.size() < kMostLamps) {
+        GameLamp l;
+        for (int k = 0; k < 3; ++k) l.pos[k] = world[12 + k], l.color[k] = at<float>(lamp, kSpotColor + 4 * k);
+        l.range = at<float>(lamp, kSpotRange);
+        l.spot = true;
+        std::memcpy(l.beam, beam, sizeof l.beam);
+        g_lamps.push_back(l);
+    }
+    g_orig_spot(material, mesh, world, lamp, beam);
 }
 
 // --- per frame -----------------------------------------------------------------------------------------------------
@@ -233,6 +1024,41 @@ void count_flush(uint64_t now)
               (now - c.since) / 1000.0, c.drawn, c.held, c.no_draw, c.no_camera, c.no_light, c.other);
     c = Counts{};
     c.since = now;
+}
+
+// What the wind carries over the ground and through the air.
+struct Air {
+    Streams streams;
+    V3 veil, eye;
+    bool have_eye = false;
+} g_air;
+bool g_air_drawn = false; // in this scene event
+
+void draw_air(const Frame& f, V3 eye, double dt, float snowfall, const Look& look)
+{
+    ++g_extras.frame; // (a new frame: the depth is copied again for the air and the flakes)
+    V3 moved = g_air.have_eye ? eye - g_air.eye : V3{};
+    if (len(moved) > 300) moved = {};
+    g_air.eye = eye;
+    g_air.have_eye = true;
+    g_air.streams.step(moved, g_wind_smooth, dt);
+    g_air.veil = g_air.veil + g_wind_smooth * (0.8 * dt);
+    g_air.veil = {wrap(g_air.veil.x, 1024), 0, wrap(g_air.veil.z, 1024)};
+    AirFrame a;
+    a.world[0] = float(wrap(eye.x, 1024)), a.world[1] = float(eye.y), a.world[2] = float(wrap(eye.z, 1024));
+    const double speed = std::sqrt(g_wind_smooth.x * g_wind_smooth.x + g_wind_smooth.z * g_wind_smooth.z);
+    if (speed > 1e-6) a.wind[0] = float(g_wind_smooth.x / speed), a.wind[1] = float(g_wind_smooth.z / speed);
+    a.wind_speed = float(speed);
+    a.veil_drift[0] = float(g_air.veil.x), a.veil_drift[1] = float(g_air.veil.z);
+    for (int i = 0; i < 2; ++i)
+        a.stream_phase[i][0] = float(g_air.streams.along[i]), a.stream_phase[i][1] = float(g_air.streams.across[i]);
+    a.snowfall = snowfall;
+    a.map = g_ground.view(eye);
+    {
+        const SnowClock::Span clock(g_clock, SnowClock::air);
+        g_extras.air(f, a, look);
+    }
+    g_air_drawn = true;
 }
 
 void on_scene(const swml_event* e, void*)
@@ -326,7 +1152,16 @@ void on_scene(const swml_event* e, void*)
         ++g_counts.no_light;
         return skipped("no light program for this view");
     }
-    if (underwater) return;
+    // (the held capture may be from before the renderer moved its origin, e.g. on a teleport: the light pass knows better)
+    V3 lit;
+    if (held && g_light_offset && g_light.graphics_offset(lit)) eye = cam_g - lit;
+    g_offset = cam_g - eye;
+    g_have_offset = true;
+    if (!held) g_light_offset = g_light.graphics_offset(lit) && len(lit - g_offset) < 0.5;
+    if (underwater) {
+        g_air_drawn = true; // nothing in the air to draw
+        return;
+    }
 
     // Time and motion.
     LARGE_INTEGER fq, now_c;
@@ -373,7 +1208,20 @@ void on_scene(const swml_event* e, void*)
     f.weather_depth = cap.has_weather ? cap.weather_tex : 0;
     f.amount = g_amount.load(), f.size = g_size.load();
     f.sea_y = float(camera_height < 1e8 ? camera_height : eye.y);
-    if (!g_renderer.draw(f, look)) return fail("the scene can't be drawn to");
+    g_lit = f;
+    listen(eye, vp);
+    pick_lamps(f, g_lamps, cam_g, 1);
+    draw_air(f, eye, dt, f.amount, look);
+    if (look.lamps > 0)
+        for (int i = 0; i < f.lamp_count; ++i)
+            for (int k = 0; k < 3; ++k) f.lamps[i].color[k] *= look.lamps;
+    else f.lamp_count = 0;
+    {
+        const SnowClock::Span clock(g_clock, SnowClock::flakes);
+        GameTarget on_game;
+        const bool game = g_extras.game_target(f, on_game);
+        if (!g_renderer.draw(f, look, game ? &on_game : nullptr)) return fail("the scene can't be drawn to");
+    }
     g_drawn_ms.store(GetTickCount64(), std::memory_order_relaxed);
     ++g_counts.drawn;
     if (held) ++g_counts.held;
@@ -395,11 +1243,84 @@ void on_scene(const swml_event* e, void*)
     }
 }
 
-void reload_task(const swml_event*, void*) { load_settings(false); }
+// Snow still lies after the last flake: its glitter, with the camera of the surfaces it was painted on.
+void draw_settled_only(const swml_render_scene& s)
+{
+    if (!g_view.valid || g_failed || !g_set.enabled || g_settled.level <= 0 || !g_have_offset || g_no_weather) return;
+    if (!s.color_texture || !s.depth_texture || s.width < 16 || s.height < 16 || !(s.far_plane > 0) || !(s.depth_log_c > 0)) return;
+    double vp[16], roof[16];
+    to_double(g_view.vp, vp), to_double(g_view.roof, roof);
+    Frame f;
+    V3 cam_g;
+    bool underwater = false;
+    double height = 0;
+    if (!set_camera(f, vp, roof, cam_g) || !g_light.read(f, cam_g, underwater, height, GetTickCount64())) return;
+    if (g_light_offset) g_light.graphics_offset(g_offset); // (no snow draw to take it from)
+    if (underwater) return;
+    f.width = s.width, f.height = s.height, f.color_texture = s.color_texture, f.depth_texture = s.depth_texture;
+    f.far_plane = s.far_plane, f.depth_log_c = s.depth_log_c;
+    f.weather_depth = g_roof.map() && glIsTexture(g_roof.map()) ? g_roof.map() : 0;
+    g_lit = f; // (the surfaces' light goes on with the day)
+    static double last = 0;
+    const double now = seconds(), dt = std::clamp(now - last, 0.0, 0.1);
+    last = now;
+    draw_air(f, cam_g - g_offset, dt, 0, g_set.look);
+}
+
+void on_scene_event(const swml_event* e, void* user)
+{
+    g_marks.mark(FrameMarks::scene);
+    struct DoneMark {
+        ~DoneMark() { g_marks.mark(FrameMarks::done); }
+    } done_mark;
+    if (!g_glass.empty()) {
+        ++g_glass_seen.frames;
+        const V3 eye = g_looked.eye;
+        for (const MeshDraw& d : g_glass) {
+            const double away = len(V3{double(d.world[12]), double(d.world[13]), double(d.world[14])} - g_offset - eye);
+            if (std::isfinite(away)) g_glass_seen.nearest = std::min(g_glass_seen.nearest, away), g_glass_seen.farthest = std::max(g_glass_seen.farthest, away);
+        }
+    }
+    g_main_glass.picture();
+    static const bool glass_gl = gl::load(nullptr);
+    if (glass_gl) { // (the glass of the main view drawn just now: buffers are only good in their frame)
+        if (g_ground.wants_glass() && !g_glass.empty()) {
+            const SavedState saved;
+            g_ground.glass(g_glass, g_offset);
+        } else {
+            g_ground.glass({}, g_offset);
+        }
+    }
+    g_glass.clear();
+    g_air_drawn = false;
+    on_scene(e, user);
+    if (e->data && e->data_size >= sizeof(swml_render_scene)) {
+        const auto& s = *static_cast<const swml_render_scene*>(e->data);
+        g_scene_w = s.width, g_scene_h = s.height;
+        static const bool gl_ok = gl::load(nullptr);
+        if (gl_ok) {
+            g_extras.prepare(); // in the menu, so the first snow doesn't wait for the shaders
+            g_ground.prepare();
+            if (!g_air_drawn) draw_settled_only(s);
+        }
+    }
+    g_view.valid = false;
+    ++g_seen.frames;
+    g_without_main = g_framed ? 0 : g_without_main + 1;
+    g_framed = false;
+    if (g_looked.valid) g_main = g_looked, g_looked.valid = false;
+}
+
+void reload_task(const swml_event*, void*)
+{
+    load_settings(false);
+    read_volume();
+}
 
 bool setup()
 {
     mod_ported_to(kPortToBuild);
+    g_extras.clock = &g_clock, g_ground.clock = &g_clock;
     load_settings(true);
     swml_handle timer = 0;
     swml2::task(SWML_LANE_GAME, &reload_task, nullptr, timer, 2000, 2000); // settings changes apply within 2 s
@@ -429,11 +1350,48 @@ bool install()
         return false;
     }
     swml_handle h = 0;
-    if (swml2::on("swml.render.scene", &on_scene, nullptr, h) != SWML_OK) {
+    if (swml2::on("swml.render.scene", &on_scene_event, nullptr, h) != SWML_OK) {
         g_failed = true;
         swlog("snow: couldn't subscribe to the scene render event");
         return false;
     }
+    // What isn't a flake: each part only when its game functions are there.
+    const bool surfaces = game_live(kSplashBindFn) &&
+                          hook_game(kSplashBindFn, reinterpret_cast<void*>(&splash_detour), reinterpret_cast<void**>(&g_orig_splash));
+    if (!surfaces) swlog("snow: the game's surface pass changed (game update?): no settled snow");
+    const bool point = surfaces && game_live(kPointLampFn) &&
+                       hook_game(kPointLampFn, reinterpret_cast<void*>(&point_lamp_detour), reinterpret_cast<void**>(&g_orig_point));
+    const bool spot = surfaces && game_live(kSpotLampFn) &&
+                      hook_game(kSpotLampFn, reinterpret_cast<void*>(&spot_lamp_detour), reinterpret_cast<void**>(&g_orig_spot));
+    const bool ground = surfaces && game_live(kDepthPassFn) && game_live(kDepthMeshFn) &&
+                        hook_game(kDepthMeshFn, reinterpret_cast<void*>(&depth_mesh_detour), reinterpret_cast<void**>(&g_orig_mesh)) &&
+                        hook_game(kDepthPassFn, reinterpret_cast<void*>(&depth_pass_detour), reinterpret_cast<void**>(&g_orig_pass));
+    if (ground && !(game_live(kGlassMeshFn) && hook_game(kGlassMeshFn, reinterpret_cast<void*>(&glass_mesh_detour), reinterpret_cast<void**>(&g_orig_glass))))
+        swlog("snow: the game's glass changed (game update?): further than about 30 m, snow under glass roofs");
+    if (ground) { // each on its own: without the feet the game's steps do, without the tick the workbench may show snow
+        if (!game_live(kSkinMeshFn) || !hook_game(kSkinMeshFn, reinterpret_cast<void*>(&skin_mesh_detour), reinterpret_cast<void**>(&g_orig_skin)))
+            swlog("snow: the game's characters changed (game update?): footprints by the game's step sounds");
+        if (!hook_game(kWeatherTickFn, reinterpret_cast<void*>(&weather_tick_detour), reinterpret_cast<void**>(&g_orig_tick)))
+            swlog("snow: the weather tick can't be watched");
+    }
+    if (ground) {
+        void* const detours[6] = {reinterpret_cast<void*>(&surface_mesh_detour<0>), reinterpret_cast<void*>(&surface_mesh_detour<1>),
+                                  reinterpret_cast<void*>(&surface_mesh_detour<2>), reinterpret_cast<void*>(&surface_mesh_detour<3>),
+                                  reinterpret_cast<void*>(&surface_mesh_detour<4>), reinterpret_cast<void*>(&surface_mesh_detour<5>)};
+        int marked = 0;
+        for (int i = 0; i < 6; ++i)
+            marked += game_live(kSurfaceMeshFns[i]) && hook_game(kSurfaceMeshFns[i], detours[i], reinterpret_cast<void**>(&g_orig_surface[i]));
+        if (marked < 6) swlog("snow: %d of 6 ways the game draws vehicles are known (game update?): some may have snow on them from afar", marked);
+    }
+    if (surfaces && !ground) swlog("snow: the game's map of roofs changed (game update?): no settled snow, no tracks");
+    const bool steps = ground && game_live(kPlaySoundFn) &&
+                       hook_game(kPlaySoundFn, reinterpret_cast<void*>(&play_sound_detour), reinterpret_cast<void**>(&g_orig_play));
+    if (ground && !steps) swlog("snow: the game's sounds changed (game update?): no footprints, no steps in snow");
+    if (steps) {
+        read_volume();
+        g_steps.start();
+    }
+    if (surfaces && !(point && spot)) swlog("snow: some of the game's lamps can't be read (game update?)");
     g_active = true;
     swlog("snow: ready");
     return true;

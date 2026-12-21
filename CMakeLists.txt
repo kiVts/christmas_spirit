@@ -11,7 +11,11 @@ add_subdirectory("${SWML_SDK_DIR}" swml_sdk)
 
 swml_add_mod(christmas_spirit SOURCES
   src/snow_mod.cpp
+  src/snow_steps.cpp
+  src/snow_feet.cpp
   src/snow_render.cpp
   src/snow_light.cpp
+  src/snow_extras.cpp
+  src/snow_ground.cpp
 )
 target_include_directories(christmas_spirit PRIVATE src)

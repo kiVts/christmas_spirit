@@ -1,5 +1,9 @@
 ﻿# Changelog
 
+## 0.2.0
+
+Snow settles and keeps tracks; lamps light it; windblown snow; three simple settings.
+
 ## 0.1.2
 
 Fixed a crash that could happen when a world loads.

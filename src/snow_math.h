@@ -12,6 +12,7 @@
 #pragma once
 #include <cmath>
 #include <cstdint>
+#include <utility>
 
 namespace xmas {
 
@@ -47,6 +48,10 @@ inline constexpr float kClassWind[kClasses] = {0.92f, 1.10f, 0.80f, 1.02f, 0.86f
 struct V3 {
     double x = 0, y = 0, z = 0;
 };
+// Share of a shell's flakes for a snowfall of 0..1. A gentler curve than the snowfall itself, so light snow still shows; and
+// the heavier it snows the denser still, twice as dense at the most.
+inline double flakes_at(double amount) { return std::pow(amount, 0.75) * (1 + amount * amount); }
+
 inline V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 inline V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 inline V3 operator*(V3 a, double s) { return {a.x * s, a.y * s, a.z * s}; }
@@ -179,6 +184,79 @@ struct Motion {
         const V3 d = offset[c] - eye;
         return {wrap(d.x, box), wrap(d.y, box), wrap(d.z, box)};
     }
+};
+
+// Each view has a roof map of its own (the player's, and one for what a vehicle's camera shows). Only the player's counts: the
+// meshes drawn into it make the snow map. A view draws its roof map, then its snow, and then says by its surfaces whose view it
+// is: only then is it known whose roof map the snow was drawn with.
+class MainRoof {
+public:
+    void snow(unsigned roof_map) { seen_ = roof_map; }
+    void surfaces(bool main_view)
+    {
+        if (main_view && seen_) roof_ = seen_;
+        seen_ = 0;
+    }
+    unsigned map() const { return roof_; }
+
+private:
+    unsigned seen_ = 0, roof_ = 0;
+};
+
+// The far map (roofs out to 143 m) is made beside the one in use, an eighth of the meshes a frame, and then takes its place.
+// A part gets the shadow maps' meshes of that part (the first part also the roof map's, after clearing), and then the main
+// view's glass of that part: the game leaves glass out of its shadow maps (it casts none), and its roof map reaches only
+// about 38 m, so the glass the player sees is the only glass further away there is. Glass is drawn after the surfaces, so
+// the new map takes the old one's place only once the glass of its last part is in (or a frame went by without glass).
+class FarParts {
+public:
+    static constexpr int kParts = 8;
+    static int part_of(unsigned vertices, int first)
+    {
+        return int((uint64_t(vertices) * 0x9e3779b1u ^ uint64_t(uint32_t(first)) * 0x85ebca77u) >> 16 & (kParts - 1));
+    }
+    // Whose shadow map meshes to keep for this frame's part; -1: none now.
+    int recording() const { return complete_ ? -1 : part_; }
+    // The snow map's frame, before anything is drawn: true when the map made last frame takes the old one's place now.
+    bool frame()
+    {
+        drawn_ = -1;
+        return std::exchange(complete_, false);
+    }
+    // The snow map's frame: the part to draw now (-1: none). seen: there were shadow maps this frame.
+    int draw(bool seen)
+    {
+        if (part_ < 0 || complete_ || !seen) return -1;
+        drawn_ = part_;
+        if (++part_ == kParts) part_ = -1, complete_ = true;
+        return drawn_;
+    }
+    // After the main view's glass: the part whose glass goes in now (-1: none).
+    int glass() const { return drawn_; }
+    // After that: true when the new map takes the old one's place now.
+    bool glass_done()
+    {
+        drawn_ = -1;
+        return std::exchange(complete_, false);
+    }
+    bool making() const { return part_ >= 0 || complete_; }
+    void start() { if (!making()) part_ = 0; }
+    void restart() { part_ = 0, drawn_ = -1, complete_ = false; }
+
+private:
+    int part_ = 0, drawn_ = -1;
+    bool complete_ = false;
+};
+
+// The glass the main view draws (after its surfaces, before the frame's picture is done). Another view (a vehicle's camera
+// screen) draws glass too, before or after it, between its own surfaces and the next view's.
+class MainGlass {
+public:
+    void surfaces(bool main_view) { taking_ = main_view; }
+    bool taking() const { return taking_; }
+    void picture() { taking_ = false; } // the main view's picture is done
+private:
+    bool taking_ = false;
 };
 
 } // namespace xmas

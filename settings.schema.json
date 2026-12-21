@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "settings": [
+    {"id": "enabled", "section": "snow", "type": "bool", "default": true, "description": "This mod's snow. Off: the game's own snow. Changes apply within two seconds, also while playing."},
+    {"id": "amount", "section": "snow", "type": "number", "default": 1.0, "min": 0, "max": 3, "description": "How much snow falls: 1 = normal, 0.5 = half (for a slower PC), up to 3 for a blizzard."},
+    {"id": "settled_snow", "section": "snow", "type": "bool", "default": true, "description": "Snow lying on the ground, roofs and trees, with tracks in it. Off is a little faster."}
+  ]
+}

@@ -27,7 +27,23 @@ void set_light(GLuint p, const Frame& f, const Look& look)
 }
 } // namespace
 
-unsigned Renderer::link(const char* vs, const char* fs, const char* name)
+void set_lamps(unsigned p, const Frame& f)
+{
+    const int n = std::clamp(f.lamp_count, 0, kMaxLamps);
+    glUniform1i(u(p, "lamp_count"), n);
+    if (n <= 0) return;
+    float pos[kMaxLamps * 4], color[kMaxLamps * 4], beam[kMaxLamps * 16];
+    for (int i = 0; i < n; ++i) {
+        std::copy_n(f.lamps[i].pos, 4, pos + i * 4);
+        std::copy_n(f.lamps[i].color, 4, color + i * 4);
+        std::copy_n(f.lamps[i].beam, 16, beam + i * 16);
+    }
+    glUniform4fv(u(p, "lamp_pos"), n, pos);
+    glUniform4fv(u(p, "lamp_color"), n, color);
+    glUniformMatrix4fv(u(p, "lamp_beam"), n, 0, beam);
+}
+
+unsigned Renderer::link(const char* vs, const char* fs, const char* name, Log log_)
 {
     char text[2048];
     auto stage = [&](GLenum kind, const char* src) -> GLuint {
@@ -77,9 +93,9 @@ bool Renderer::init()
         log_(text);
         return false;
     }
-    flake_ = link(kFlakeVertex, kFlakeFragment, "flake");
-    far_ = link(kFarVertex, kFarFragment, "distant flake");
-    haze_ = link(kFullVertex, kHazeFragment, "haze");
+    flake_ = link(kFlakeVertex, kFlakeFragment, "flake", log_);
+    far_ = link(kFarVertex, kFarFragment, "distant flake", log_);
+    haze_ = link(kFullVertex, kHazeFragment, "haze", log_);
     if (!flake_ || !far_ || !haze_) return false;
     glGenVertexArrays(1, &vao_);
     glGenFramebuffers(1, &fb_);
@@ -89,10 +105,16 @@ bool Renderer::init()
     return ready_;
 }
 
-bool Renderer::draw(const Frame& f, const Look& look)
+bool Renderer::draw(const Frame& f, const Look& look, const GameTarget* target)
 {
     if (!ready_ || !f.color_texture || !f.depth_texture || f.width < 16 || f.height < 16) return false;
-
+    const GLuint depth = target ? target->depth : f.depth_texture;
+    if (target) {
+        // The game's own framebuffer, the picture its only draw buffer (the depth read from target->depth).
+        glBindFramebuffer(DRAW_FRAMEBUFFER, target->framebuffer);
+        const GLenum only = target->attachment;
+        glDrawBuffers(1, &only);
+    } else {
     // Our own framebuffer holding only the scene colour (the scene depth is read as a texture; attached to the game's
     // framebuffer it would be a feedback loop). Attached every frame: the game may recreate the texture under the
     // same name.
@@ -108,6 +130,7 @@ bool Renderer::draw(const Frame& f, const Look& look)
     }
     const GLenum buffers[1] = {COLOR_ATTACHMENT0};
     glDrawBuffers(1, buffers);
+    }
     glViewport(0, 0, GLsizei(f.width), GLsizei(f.height));
     glDisable(DEPTH_TEST);
     glDisable(CULL_FACE);
@@ -140,7 +163,7 @@ bool Renderer::draw(const Frame& f, const Look& look)
     const float size_scale = std::clamp(look.size, 0.2f, 4.0f);
 
     glActiveTexture(TEXTURE0 + 0);
-    glBindTexture(TEXTURE_2D, f.depth_texture);
+    glBindTexture(TEXTURE_2D, depth);
     glActiveTexture(TEXTURE0 + 1);
     glBindTexture(TEXTURE_2D, f.weather_depth);
 
@@ -164,9 +187,9 @@ bool Renderer::draw(const Frame& f, const Look& look)
         glDrawArrays(TRIANGLES, 0, 3);
     }
 
-    // Flake counts: a gentler curve than the snowfall itself, so light snow still shows.
+    constexpr double kFlakeShare = 0.75;
     auto count = [&](int s, float scale) {
-        return int(std::lround(double(kShellTable[s].flakes) * std::pow(double(amount), 0.75) * std::clamp(scale, 0.0f, 4.0f)));
+        return int(std::lround(double(kShellTable[s].flakes) * kFlakeShare * flakes_at(amount) * std::clamp(scale, 0.0f, 4.0f)));
     };
 
     // 2. Distant flakes (point sprites), far shells first.
@@ -189,6 +212,7 @@ bool Renderer::draw(const Frame& f, const Look& look)
         glUniform1f(u(p, "radius"), 0.028f * size_scale * (0.8f + 0.5f * f.size));
         glUniform1f(u(p, "flutter"), std::clamp(look.flutter, 0.0f, 3.0f));
         glUniform1f(u(p, "opacity"), 0.9f);
+        set_lamps(p, f);
         GLint point_size_was = 0; // the game's state, put back as it was
         glGetIntegerv(PROGRAM_POINT_SIZE, &point_size_was);
         glEnable(PROGRAM_POINT_SIZE);
@@ -228,6 +252,7 @@ bool Renderer::draw(const Frame& f, const Look& look)
         glUniform1f(u(p, "sparkle"), std::clamp(look.sparkle, 0.0f, 3.0f));
         glUniform1f(u(p, "streak_time"), 0.004f * std::clamp(look.streaks, 0.0f, 3.0f));
         glUniform1f(u(p, "opacity"), 0.92f);
+        set_lamps(p, f);
         const GLint off = u(p, "offs"), box = u(p, "box"), band = u(p, "band"), shell = u(p, "shell"),
                     boost = u(p, "size_boost");
         for (int s = kNearShells - 1; s >= 0; --s) { // far to near
@@ -246,6 +271,12 @@ bool Renderer::draw(const Frame& f, const Look& look)
     glEndQuery(TIME_ELAPSED);
     glBindVertexArray(0);
     glUseProgram(0);
+    if (target) {
+        GLenum restore[8];
+        for (int i = 0; i < target->draw_count; ++i) restore[i] = GLenum(target->buffers[i]);
+        glDrawBuffers(target->draw_count, restore); // (the game's own, as they were)
+        return true;
+    }
     // Let go of the game's texture (an attachment would keep a deleted texture's memory alive).
     glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, 0, 0);
     attached_ = 0;

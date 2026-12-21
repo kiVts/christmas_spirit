@@ -82,7 +82,31 @@ vec3 flake_light(vec3 dir) {
 }
 )"
 
-constexpr const char* kFlakeVertex = "#version 330 core\n" XMAS_COMMON R"(
+// Lamps near the camera (headlights, floodlights, bulbs), with the game's own falloff. Positions are camera-relative.
+#define XMAS_LAMPS R"(
+uniform int lamp_count;
+uniform vec4 lamp_pos[16];    // position, range
+uniform vec4 lamp_color[16];  // colour, 1 = a spot light
+uniform mat4 lamp_beam[16];   // spot: camera-relative point -> the beam's clip space
+vec3 lamp_at(int i, vec3 rel) {
+    float d = length(rel - lamp_pos[i].xyz), range = lamp_pos[i].w;
+    if (d >= range) return vec3(0.0);
+    if (lamp_color[i].w < 0.5) return lamp_color[i].rgb * 0.16 * (1.0 / max(d, 0.05) - 1.0 / range);
+    vec4 clip = lamp_beam[i] * vec4(rel, 1.0);
+    if (clip.w <= 0.0) return vec3(0.0);
+    float k = d / range;
+    k = 1.0 - k * k * k * k;
+    float cone = 1.0 - smoothstep(0.55, 1.0, length(clip.xy / clip.w));
+    return lamp_color[i].rgb * 100.0 * cone * min(k * k / (d * d + 1.0), 1.0);
+}
+vec3 lamp_light(vec3 rel) {
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < lamp_count; ++i) sum += lamp_at(i, rel);
+    return min(sum, vec3(12.0));
+}
+)"
+
+constexpr const char* kFlakeVertex = "#version 330 core\n" XMAS_COMMON XMAS_LAMPS R"(
 uniform vec4 c0;              // view_proj * (camera, 1)
 uniform mat4 vp3;             // view_proj with its translation column zeroed (camera-relative points)
 uniform vec3 offs[16];        // per motion class: drift minus camera, wrapped into this shell's box
@@ -192,6 +216,7 @@ void main() {
     vec3 c = flake_light(dir);
     float glint = pow(face, 90.0) * step(0.35, h3.x) * sparkle * (1.0 - defocus);
     c += albedo * (light_sun * 14.0 + light_moon * 6.0) * glint;
+    if (lamp_count > 0) c += albedo * lamp_light(rel) * (1.0 + 2.0 * glint);
     c = mix(fog_color(dir), c, exp(-d * fog_density));
     color = vec4(c, coverage);
 
@@ -404,7 +429,7 @@ void main() {
 
 // Distant flakes (the outer shells): one point sprite per flake, a soft dot a pixel or two across, lit and fogged like
 // the near ones. Cost follows the flake count, not the screen size.
-constexpr const char* kFarVertex = "#version 330 core\n" XMAS_COMMON R"(
+constexpr const char* kFarVertex = "#version 330 core\n" XMAS_COMMON XMAS_LAMPS R"(
 uniform vec4 c0;
 uniform mat4 vp3;
 uniform vec3 offs[16];
@@ -443,6 +468,7 @@ void main() {
     float coverage = opacity * weight * min(1.0, r_true * r_true / (r * r));
     vec3 dir = rel / d;
     vec3 c = mix(fog_color(dir), flake_light(dir), exp2(-1.4427 * d * fog_density));
+    if (lamp_count > 0) c += albedo * lamp_light(rel) * exp2(-1.4427 * d * fog_density);
     gl_Position = clip;
     gl_PointSize = 2.0 * r + 2.0;
     view_z = clip.w;
@@ -468,5 +494,4 @@ void main() {
 }
 )";
 
-#undef XMAS_COMMON
 } // namespace xmas

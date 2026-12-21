@@ -61,6 +61,15 @@ bool read_weather_program(GLuint program, float (&view_proj)[16], float (&weathe
     return true;
 }
 
+bool read_splash_program(GLuint program, float (&view_proj)[16], float (&roof)[16])
+{
+    const GLint vp = glGetUniformLocation(program, "mat_view_proj"), r = glGetUniformLocation(program, "mat_world_to_splash_camera");
+    if (vp < 0 || r < 0) return false;
+    uniform(program, vp, view_proj);
+    uniform(program, r, roof);
+    return true;
+}
+
 void LightReader::scan()
 {
     programs_.clear();
@@ -138,6 +147,13 @@ bool LightReader::read(Frame& f, V3 cam_g, bool& underwater, double& camera_heig
         f.sky_zenith[k] = sky_z[k];
     }
     f.fog_density = std::max(fog[0], 0.0f);
+    const GLint at = glGetUniformLocation(p, "graphics_offset");
+    if (at >= 0) {
+        float offset[3] = {};
+        uniform(p, at, offset);
+        offset_ = {offset[0], offset[1], offset[2]};
+        has_offset_ = std::isfinite(offset_.x) && std::isfinite(offset_.y) && std::isfinite(offset_.z);
+    }
     const double n = std::sqrt(double(f.to_sun[0]) * f.to_sun[0] + double(f.to_sun[1]) * f.to_sun[1] + double(f.to_sun[2]) * f.to_sun[2]);
     if (n > 1e-6)
         for (float& v : f.to_sun) v = float(v / n);

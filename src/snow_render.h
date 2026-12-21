@@ -7,6 +7,14 @@
 
 namespace xmas {
 
+// A lamp near the camera, camera-relative.
+struct Lamp {
+    float pos[4] = {};             // position, range
+    float color[4] = {};           // colour, 1 = a spot light (0: shines every way)
+    float beam[16] = {};           // spot: camera-relative point -> the beam's clip space
+};
+inline constexpr int kMaxLamps = 16;
+
 // Everything one frame of snow needs, in the units the shaders take.
 struct Frame {
     // the target
@@ -33,7 +41,10 @@ struct Frame {
     float ambient[3] = {}, sun[3] = {}, moon[3] = {}, to_sun[3] = {0, 1, 0};
     float sky_horizon[3] = {}, sky_zenith[3] = {};
     float fog_density = 0;
+    Lamp lamps[kMaxLamps];
+    int lamp_count = 0;
 };
+void set_lamps(unsigned program, const Frame& frame); // the lamps' uniforms, program current
 
 // The player's settings (settings.ini [snow]).
 struct Look {
@@ -47,6 +58,25 @@ struct Look {
     float distant = 1;
     float haze = 1;
     float wind = 1;
+    // Around the flakes (snow_extras.h):
+    float lamps = 1;        // lamps light the flakes
+    float halos = 0;        // beams and halos of lamps in the snowy air (off unless set)
+    float settled = 1;      // snow settles on the ground, roofs, trees and vehicles
+    float drifting = 0;     // streams of snow blowing over the ground (off unless set)
+    float veils = 1;        // curtains of snow moving through the air
+    float glitter = 1;      // settled snow glitters
+    float tracks = 1;       // tires, feet and dragged things leave tracks
+    float depth = 1;        // mounds and tracks look deep
+    float refill = 60;      // minutes the heaviest snow takes to fill a track; 0: never
+    float steps = 1;        // volume of steps in snow
+    float cover = 12;       // minutes the heaviest snowfall takes to cover everything
+};
+
+// The game's own framebuffer of the picture and how to read the depth while drawing on it (Extras::game_target): drawn on
+// a framebuffer of the mod's, the game's picture made the game's later passes slower.
+struct GameTarget {
+    unsigned framebuffer = 0, attachment = 0, depth = 0; // depth: a copy when the game's framebuffer has the depth attached
+    int draw_count = 0, buffers[8] = {};                 // its draw buffers, to be put back
 };
 
 class Renderer {
@@ -56,11 +86,12 @@ public:
     // Needs the GL context current. False (logged) when the shaders don't build or GL lacks an entry point.
     bool init();
     // Draws over frame.color_texture. False (logged) when the target can't be drawn to.
-    bool draw(const Frame& frame, const Look& look);
+    bool draw(const Frame& frame, const Look& look, const GameTarget* target = nullptr);
     float gpu_ms() const { return gpu_ms_; }
 
+    static unsigned link(const char* vs, const char* fs, const char* name, Log log);
+
 private:
-    unsigned link(const char* vs, const char* fs, const char* name);
     Log log_;
     unsigned flake_ = 0, far_ = 0, haze_ = 0, vao_ = 0, fb_ = 0, attached_ = 0;
     unsigned queries_[4] = {};

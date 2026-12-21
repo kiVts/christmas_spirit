@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 #include <cstdint>
+#include <vector>
 
 namespace xmas::gl {
 using GLenum = unsigned int;
@@ -20,20 +21,36 @@ constexpr GLenum TEXTURE_2D = 0x0DE1, TEXTURE0 = 0x84C0, FRAMEBUFFER = 0x8D40, D
                  READ_FRAMEBUFFER = 0x8CA8, COLOR_ATTACHMENT0 = 0x8CE0, FRAMEBUFFER_COMPLETE = 0x8CD5,
                  VERTEX_SHADER = 0x8B31, FRAGMENT_SHADER = 0x8B30, COMPILE_STATUS = 0x8B81, LINK_STATUS = 0x8B82,
                  TRIANGLES = 0x0004, BLEND = 0x0BE2, DEPTH_TEST = 0x0B71, CULL_FACE = 0x0B44, SCISSOR_TEST = 0x0C11,
-                 STENCIL_TEST = 0x0B90, FRAMEBUFFER_SRGB = 0x8DB9, ONE = 1, ZERO = 0, ONE_MINUS_SRC_ALPHA = 0x0303,
+                 STENCIL_TEST = 0x0B90, FRAMEBUFFER_SRGB = 0x8DB9, ONE = 1, ZERO = 0, ONE_MINUS_SRC_ALPHA = 0x0303, CONSTANT_ALPHA = 0x8003,
                  FUNC_ADD = 0x8006, CURRENT_PROGRAM = 0x8B8D, VIEWPORT = 0x0BA2, TEXTURE_BINDING_2D = 0x8069,
-                 ACTIVE_TEXTURE = 0x84E0, TEXTURE_WIDTH = 0x1000, TEXTURE_HEIGHT = 0x1001, RGBA16F = 0x881A,
+                 ACTIVE_TEXTURE = 0x84E0, TEXTURE_WIDTH = 0x1000, TEXTURE_HEIGHT = 0x1001, RGBA16F = 0x881A, RGBA32F = 0x8814,
                  RGBA = 0x1908, FLOAT_TYPE = 0x1406, DEPTH_COMPONENT32F = 0x8CAC, DEPTH_COMPONENT = 0x1902,
                  TEXTURE_MIN_FILTER = 0x2801, TEXTURE_MAG_FILTER = 0x2800, NEAREST = 0x2600, LINEAR = 0x2601,
                  TEXTURE_WRAP_S = 0x2802, TEXTURE_WRAP_T = 0x2803, CLAMP_TO_EDGE = 0x812F, UNSIGNED_BYTE = 0x1401,
                  R32F = 0x822E, RED = 0x1903, COLOR_ATTACHMENT1 = 0x8CE1, TEXTURE_COMPARE_MODE = 0x884C,
                  TIME_ELAPSED = 0x88BF, QUERY_RESULT = 0x8866, QUERY_RESULT_AVAILABLE = 0x8867,
-                 DEPTH_ATTACHMENT = 0x8D00, POINTS = 0x0000, PROGRAM_POINT_SIZE = 0x8642, COLOR_BUFFER_BIT = 0x4000, DEPTH_BUFFER_BIT = 0x0100;
+                 DEPTH_ATTACHMENT = 0x8D00, POINTS = 0x0000, PROGRAM_POINT_SIZE = 0x8642, COLOR_BUFFER_BIT = 0x4000, DEPTH_BUFFER_BIT = 0x0100,
+                 TEXTURE_2D_MULTISAMPLE = 0x9100, TEXTURE_BINDING_2D_MULTISAMPLE = 0x9104, SAMPLER_BINDING = 0x8919,
+                 DRAW_FRAMEBUFFER_BINDING = 0x8CA6, VERTEX_ARRAY_BINDING = 0x85B5, DRAW_BUFFER0 = 0x8825, MAX_DRAW_BUFFERS = 0x8824, NONE = 0,
+                 SAMPLES = 0x80A9, ATTACHMENT_OBJECT_TYPE = 0x8CD0, ATTACHMENT_OBJECT_NAME = 0x8CD1, TEXTURE = 0x1702,
+                 COLOR_WRITEMASK = 0x0C23, DEPTH_WRITEMASK = 0x0B72, BLEND_SRC_RGB = 0x80C9, BLEND_DST_RGB = 0x80C8,
+                 BLEND_SRC_ALPHA = 0x80CB, BLEND_DST_ALPHA = 0x80CA, BLEND_EQUATION_RGB = 0x8009,
+                 BLEND_EQUATION_ALPHA = 0x883D, RGBA8 = 0x8058, RG8 = 0x822B, RG = 0x8227, RG16F = 0x822F,
+                 REPEAT = 0x2901, LINEAR_MIPMAP_LINEAR = 0x2703, ARRAY_BUFFER = 0x8892,
+                 ELEMENT_ARRAY_BUFFER = 0x8893, ARRAY_BUFFER_BINDING = 0x8894, PIXEL_PACK_BUFFER = 0x88EB,
+                 PIXEL_PACK_BUFFER_BINDING = 0x88ED, STREAM_READ = 0x88E1, MAP_READ_BIT = 0x0001, UNSIGNED_SHORT = 0x1403,
+                 LESS = 0x0201, DEPTH_FUNC = 0x0B74, SCISSOR_BOX = 0x0C10, DEPTH_CLAMP = 0x864F, DEPTH_CLEAR_VALUE = 0x0B73, MAX_OP = 0x8008,
+                 FUNC_REVERSE_SUBTRACT = 0x800B, COLOR = 0x1800, DEPTH = 0x1801, R8 = 0x8229, RG16 = 0x822C, RGBA16 = 0x805B,
+                 SYNC_GPU_COMMANDS_COMPLETE = 0x9117, ALREADY_SIGNALED = 0x911A, CONDITION_SATISFIED = 0x911C,
+                 PACK_ALIGNMENT = 0x0D05, PACK_ROW_LENGTH = 0x0D02, PIXEL_UNPACK_BUFFER = 0x88EC,
+                 PIXEL_UNPACK_BUFFER_BINDING = 0x88EF, UNPACK_ALIGNMENT = 0x0CF5, UNPACK_ROW_LENGTH = 0x0CF2, UNPACK_SKIP_ROWS = 0x0CF3,
+                 UNPACK_SKIP_PIXELS = 0x0CF4, TIMESTAMP = 0x8E28, BUFFER_SIZE = 0x8764, READ_FRAMEBUFFER_BINDING = 0x8CAA;
 
 #define XMAS_GL_FUNCS(X)                                                                                            \
     X(void, glGetIntegerv, GLenum, GLint*)                                                                          \
     X(GLboolean, glIsProgram, GLuint)                                                                               \
     X(GLboolean, glIsTexture, GLuint)                                                                               \
+    X(GLboolean, glIsFramebuffer, GLuint)                                                                           \
     X(void, glGetUniformfv, GLuint, GLint, GLfloat*)                                                                \
     X(void, glGetUniformiv, GLuint, GLint, GLint*)                                                                  \
     X(void, glGetTexLevelParameteriv, GLenum, GLint, GLenum, GLint*)                                                \
@@ -42,6 +59,8 @@ constexpr GLenum TEXTURE_2D = 0x0DE1, TEXTURE0 = 0x84C0, FRAMEBUFFER = 0x8D40, D
     X(void, glDeleteTextures, GLsizei, const GLuint*)                                                               \
     X(void, glBindTexture, GLenum, GLuint)                                                                          \
     X(void, glTexImage2D, GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*)               \
+    X(void, glTexSubImage2D, GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void*)            \
+    X(void, glPixelStorei, GLenum, GLint)                                                                           \
     X(void, glTexParameteri, GLenum, GLenum, GLint)                                                                 \
     X(void, glActiveTexture, GLenum)                                                                                \
     X(void, glGenFramebuffers, GLsizei, GLuint*)                                                                    \
@@ -52,6 +71,7 @@ constexpr GLenum TEXTURE_2D = 0x0DE1, TEXTURE0 = 0x84C0, FRAMEBUFFER = 0x8D40, D
     X(void, glDrawBuffers, GLsizei, const GLenum*)                                                                  \
     X(void, glReadBuffer, GLenum)                                                                                   \
     X(void, glReadPixels, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*)                                    \
+    X(void, glScissor, GLint, GLint, GLsizei, GLsizei)                                                              \
     X(void, glViewport, GLint, GLint, GLsizei, GLsizei)                                                             \
     X(void, glEnable, GLenum)                                                                                       \
     X(void, glDisable, GLenum)                                                                                      \
@@ -93,11 +113,62 @@ constexpr GLenum TEXTURE_2D = 0x0DE1, TEXTURE0 = 0x84C0, FRAMEBUFFER = 0x8D40, D
     X(void, glBeginQuery, GLenum, GLuint)                                                                           \
     X(void, glEndQuery, GLenum)                                                                                     \
     X(void, glGetQueryObjectiv, GLuint, GLenum, GLint*)                                                             \
-    X(void, glGetQueryObjectui64v, GLuint, GLenum, uint64_t*)
+    X(void, glGetQueryObjectui64v, GLuint, GLenum, uint64_t*)                                                       \
+    X(void, glGetBooleanv, GLenum, GLboolean*)                                                                      \
+    X(GLboolean, glIsEnabled, GLenum)                                                                               \
+    X(void, glEnablei, GLenum, GLuint)                                                                              \
+    X(GLboolean, glIsEnabledi, GLenum, GLuint)                                                                      \
+    X(void, glBlendColor, GLfloat, GLfloat, GLfloat, GLfloat)                                                       \
+    X(void, glDisablei, GLenum, GLuint)                                                                             \
+    X(void, glGenerateMipmap, GLenum)                                                                               \
+    X(GLint, glGetFragDataLocation, GLuint, const GLchar*)                                                          \
+    X(void, glGetFramebufferAttachmentParameteriv, GLenum, GLenum, GLenum, GLint*)                                  \
+    X(void, glGenBuffers, GLsizei, GLuint*)                                                                         \
+    X(void, glDeleteBuffers, GLsizei, const GLuint*)                                                                \
+    X(void, glQueryCounter, GLuint, GLenum)                                                                         \
+    X(void, glBindBuffer, GLenum, GLuint)                                                                           \
+    X(void, glBufferData, GLenum, intptr_t, const void*, GLenum)                                                    \
+    X(void*, glMapBufferRange, GLenum, intptr_t, intptr_t, GLbitfield)                                              \
+    X(void, glGetBufferParameteriv, GLenum, GLenum, GLint*)                                                         \
+    X(void, glGetBufferSubData, GLenum, intptr_t, intptr_t, void*)                                                  \
+    X(GLboolean, glUnmapBuffer, GLenum)                                                                             \
+    X(void*, glFenceSync, GLenum, GLbitfield)                                                                       \
+    X(GLenum, glClientWaitSync, void*, GLbitfield, uint64_t)                                                        \
+    X(void, glDeleteSync, void*)                                                                                    \
+    X(void, glVertexAttribPointer, GLuint, GLint, GLenum, GLboolean, GLsizei, const void*)                          \
+    X(void, glEnableVertexAttribArray, GLuint)                                                                      \
+    X(void, glDrawElements, GLenum, GLsizei, GLenum, const void*)                                                   \
+    X(void, glDepthFunc, GLenum)                                                                                    \
+    X(void, glClearBufferfv, GLenum, GLint, const GLfloat*)
 
 #define XMAS_GL_DECL(ret, name, ...) using name##_t = ret(WINAPI*)(__VA_ARGS__); inline name##_t name = nullptr;
 XMAS_GL_FUNCS(XMAS_GL_DECL)
 #undef XMAS_GL_DECL
+// GL 3.3 sampler objects: optional here (null when the driver has none).
+using glBindSampler_t = void(WINAPI*)(GLuint, GLuint);
+inline glBindSampler_t glBindSampler = nullptr;
+// GL 4.3, optional (null without it).
+using glCopyImageSubData_t = void(WINAPI*)(GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei,
+                                           GLsizei);
+inline glCopyImageSubData_t glCopyImageSubData = nullptr;
+constexpr GLenum UNSIGNED_INT = 0x1405, TEXTURE_INTERNAL_FORMAT = 0x1003, DEPTH_STENCIL = 0x84F9,
+                 UNSIGNED_INT_24_8 = 0x84FA, FLOAT_32_UNSIGNED_INT_24_8_REV = 0x8DAD, DEPTH24_STENCIL8 = 0x88F0, DEPTH32F_STENCIL8 = 0x8CAD;
+
+// Where a uniform is. Names are literals: each is asked for once, the driver is slow to answer.
+inline GLint uniform_at(GLuint program, const char* name)
+{
+    struct Known {
+        GLuint program;
+        const char* name;
+        GLint at;
+    };
+    static std::vector<Known> known[64];
+    std::vector<Known>& some = known[(reinterpret_cast<uintptr_t>(name) >> 3 ^ program) & 63];
+    for (const Known& k : some)
+        if (k.program == program && k.name == name) return k.at;
+    some.push_back({program, name, glGetUniformLocation(program, name)});
+    return some.back().at;
+}
 
 inline void* proc(const char* name)
 {
@@ -122,6 +193,8 @@ inline bool load(const char** missing)
     }
     XMAS_GL_FUNCS(XMAS_GL_LOAD)
 #undef XMAS_GL_LOAD
+    glBindSampler = reinterpret_cast<glBindSampler_t>(proc("glBindSampler"));
+    glCopyImageSubData = reinterpret_cast<glCopyImageSubData_t>(proc("glCopyImageSubData"));
     return ok;
 }
 
