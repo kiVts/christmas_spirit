@@ -188,19 +188,21 @@ struct Motion {
 
 // Each view has a roof map of its own (the player's, and one for what a vehicle's camera shows). Only the player's counts: the
 // meshes drawn into it make the snow map. A view draws its roof map, then its snow, and then says by its surfaces whose view it
-// is: only then is it known whose roof map the snow was drawn with.
+// is: only then is it known whose roof map the snow was drawn with. Where no snow falls (it may lie: who joins a game after it
+// stopped has never seen any fall) the roof map itself tells.
 class MainRoof {
 public:
+    void pass(unsigned roof_map) { passed_ = roof_map; } // it is drawn now
     void snow(unsigned roof_map) { seen_ = roof_map; }
     void surfaces(bool main_view)
     {
-        if (main_view && seen_) roof_ = seen_;
-        seen_ = 0;
+        if (const unsigned map = seen_ ? seen_ : passed_; main_view && map) roof_ = map;
+        seen_ = passed_ = 0;
     }
     unsigned map() const { return roof_; }
 
 private:
-    unsigned seen_ = 0, roof_ = 0;
+    unsigned passed_ = 0, seen_ = 0, roof_ = 0;
 };
 
 // The far map (roofs out to 143 m) is made beside the one in use, an eighth of the meshes a frame, and then takes its place.

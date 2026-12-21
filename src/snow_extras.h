@@ -11,6 +11,7 @@
 #include "snow_render.h"
 
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <vector>
 
@@ -23,29 +24,38 @@ struct Settled {
     double level = 0;         // 0..1: how long it has been snowing here, in terms of what covers everything
     double fallen = 0;        // ... and everywhere: what another place has
     double here = 0;          // seconds in this world, up to kArriving
-    double was = 0;           // how much there was when it last snowed
-    double melted = 0;        // how much of that went while the camera stayed
+    bool lay = false;         // snow lay here to be seen (until thawed())
+    static constexpr double kBare = 0.03; // less than this can't be seen (lying() 0.004)
     static constexpr double kArriving = 4; // a world where it already snows lies in snow; the weather comes in a moment after the player
     // How much of its full depth the snow has: a dusting for long, then more and more.
     double lying() const { return std::pow(level, 1.6); }
-    // snowfall 0..1; moved: metres the camera travelled since the last step; minutes: the heaviest snowfall takes to cover everything
-    void step(double dt, double snowfall, double moved, double minutes = 12)
+    // snowfall 0..1; moved: metres the camera travelled since the last step; minutes: the heaviest snowfall takes to cover
+    // everything; melt_minutes: all of it takes to melt.
+    void step(double dt, double snowfall, double moved, double minutes = 12, double melt_minutes = 5)
     {
         const double target = snowfall > 0.02 ? 1 : 0;
-        if (target > 0) melted = 0, was = level;
-        else if (here >= kArriving) melted = std::clamp(melted + (level > 0 ? dt / 300.0 : 0.0) - moved / 1000.0, 0.0, 1.0);
         if (here < kArriving) {
             here += dt;
             level = fallen = target;
+            lay = lay || level > kBare;
             return;
         }
         // (never past the target: at rest it doesn't move at all)
-        const double grow = dt * std::pow(std::clamp(snowfall, 0.0, 1.0), 0.7) / (60 * std::fmax(minutes, 0.1)), melt = dt / 300.0;
+        const double grow = dt * std::pow(std::clamp(snowfall, 0.0, 1.0), 0.7) / (60 * std::fmax(minutes, 0.1)), melt = dt / (60 * std::fmax(melt_minutes, 0.1));
         for (double* v : {&level, &fallen}) *v = target > *v ? std::fmin(*v + grow, 1.0) : target < *v ? std::fmax(*v - melt, 0.0) : *v;
         level += (fallen - level) * (1.0 - std::exp(-moved / 1500.0)); // other places have their own snow
+        lay = lay || level > kBare;
     }
-    // All that lay here is gone, the tracks with it (not merely left behind).
-    bool thawed() const { return level <= 0 && was > 0.02 && melted > was * 0.95; }
+    // True once when the last of the snow that lay is gone, here and everywhere: the tracks go with it, wherever they are (what
+    // falls next lies on bare ground).
+    bool thawed()
+    {
+        if (!lay || std::fmax(level, fallen) > kBare) return false;
+        lay = false;
+        return true;
+    }
+    // Joined a game, or it snows there: as much lies as with the host.
+    void at_least(double lies) { level = std::fmax(level, lies), fallen = std::fmax(fallen, lies), lay = lay || level > kBare; }
     void elsewhere() { level = fallen; }
 };
 
@@ -92,6 +102,7 @@ struct SettleFrame {
     float world[3] = {};                        // camera: x, z wrapped at 1024 m; y height above the sea
     float settled = 0;
     float depth = 1;                            // strength of mounds and tracks
+    float see = 0.14f;                          // dark ground shows through this much (main view)
     bool main_view = false;                     // keep the cover for air()
     // People: places all over each body, relative to the camera, and a ball around them all. Nothing settles within kSkinReach.
     static constexpr size_t kPeople = 12;
@@ -118,11 +129,17 @@ public:
     using Log = void (*)(const char*);
     explicit Extras(Log log);
     SnowClock* clock = nullptr; // the parts of settle() are timed with it
+    bool onto_game = true;      // settled snow straight onto the game's surfaces, where the driver can (else by way of the mod's own)
     // Builds the shaders ahead of the first snow (a few hundredths of a second, once).
     void prepare();
     unsigned noise() const { return noise_; } // for the snow map; 0 before prepare()
     // The surfaces the game is drawing now, from its current program and framebuffer. False when they can't be used.
     bool surfaces(Surfaces& out);
+    // Whether the game's surfaces store distances (snow_depth_kind.h), from the program drawing them now. Looked up again when
+    // that changes, after forget_depth() (a new world: its shaders may be a mod's) and now and then.
+    void read_depth_kind();
+    void forget_depth() { depth_program_ = 0; }
+    bool depth_ray() const { return depth_ray_; }
     // The caller keeps a SavedState around it.
     void settle(const Surfaces& s, const SettleFrame& f);
     // Leaves GL state as Renderer::draw does (the scene event's contract).
@@ -134,18 +151,19 @@ public:
 
 private:
     bool init();
-    bool build_settle(int samples);
-    void size_surface(int w, int h);
+    bool build_settle(int samples, bool onto);
+    void size_surface(int w, int h, bool own); // own: the mod's own colour and tilt as well
+    bool settle_onto(const Surfaces& s, const std::function<void(unsigned)>& paint);
     void size_glow(int w, int h);
     void size_veil(int w, int h);
     void fail(bool& part, const char* why);
 
     Log log_;
-    bool init_ = false, broken_ = false, settle_off_ = false, air_off_ = false, logged_surfaces_ = false;
+    bool init_ = false, broken_ = false, settle_off_ = false, onto_off_ = false, onto_logged_ = false, air_off_ = false, logged_surfaces_ = false;
     unsigned vao_ = 0, fb_ = 0, noise_ = 0, surface_tex_ = 0;
     std::future<std::vector<uint16_t>> surface_px_; // worked out in the background from the start
-    unsigned settle_single_ = 0, settle_first_ = 0, settle_each_ = 0, tilt_ = 0, glow_ = 0, air_ = 0, veil_ = 0;
-    unsigned surface_ = 0, glow_tex_ = 0, veil_tex_ = 0, snow_color_ = 0, blend_on_ = 0;
+    unsigned settle_onto_ = 0, settle_single_ = 0, settle_first_ = 0, settle_each_ = 0, tilt_ = 0, glow_ = 0, air_ = 0, veil_ = 0;
+    unsigned tilt_tex_ = 0, cover_tex_ = 0, glow_tex_ = 0, veil_tex_ = 0, snow_color_ = 0, blend_on_ = 0;
     // The game's own framebuffer with the picture as a colour attachment (and not its depth): the air is drawn on it.
     unsigned game_fb_ = 0, game_attachment_ = 0, game_for_ = 0;
     bool game_logged_ = false, game_has_depth_ = false;
@@ -158,6 +176,9 @@ private:
     int veil_w_ = 0, veil_h_ = 0;
     int surface_w_ = 0, surface_h_ = 0, glow_w_ = 0, glow_h_ = 0;
     uint64_t surface_ms_ = 0;                   // when the surface was drawn
+    unsigned depth_program_ = 0;                // looked at for the depth's meaning
+    int depth_checks_ = 0;
+    bool depth_ray_ = false;
 };
 
 } // namespace xmas

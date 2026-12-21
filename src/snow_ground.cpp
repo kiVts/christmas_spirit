@@ -52,7 +52,8 @@ void main() {
 // Pressed snow: an underside lower than the snow's surface, or the sole of a boot.
 constexpr const char* kPressFragment = R"(#version 330 core
 in vec2 uv;
-out vec4 color;
+layout(location = 0) out vec4 color;
+layout(location = 1) out vec4 own;  // the same, into the tracks pressed here (with tracks shared: what is sent)
 uniform sampler2D ground, movers;
 uniform float ground_top;         // above mover height 0
 uniform float sea;                // ... and the sea: no snow on its floor
@@ -132,6 +133,7 @@ void main() {
     }
     if (max(p, ridge) <= 0.004) discard;
     color = vec4(p, ridge, 0.0, 0.0);
+    own = color;
 })";
 // The sharp tracks into the wide ones, and back where the sharp map comes to a place again.
 constexpr const char* kCopyFragment = R"(#version 330 core
@@ -148,10 +150,126 @@ void main() {
     for (int i = 0; i < 4; ++i) p += 0.25 * textureLod(from, at + from_torus + vec2(i < 2 ? -spread : spread, (i & 1) == 0 ? -spread : spread), 0.0).rg;
     color = vec4(p, 0.0, 0.0);
 })";
-constexpr const char* kFlatFragment = R"(#version 330 core
+// --- water and warmth on the ground --------------------------------------------------------------------------------
+// A texture over the sharp map (7 cm cells, fixed to the world and wrapping as the tracks): R water, metres deep; G how far
+// the snow is melted by it (0: not at all); B wet ground, drying; A warmth: the snow it can still
+// melt. Water runs to where it is lower and takes its warmth along; melting uses the warmth up, so it stops by itself.
+#define XMAS_WATER R"(
+uniform sampler2D ground;    // depth: 0 highest .. 1 nothing
+float height_of(ivec2 c) { return -400.0 * texelFetch(ground, clamp(c * 2 + 1, ivec2(0), ivec2(2047)), 0).r; } // under the map's top
+)"
+constexpr const char* kPourFragment = "#version 330 core\n" XMAS_WATER R"(
+in vec2 uv;
 out vec4 color;
+uniform vec4 spot;           // place in the map (metres), height under the map's top, radius
+uniform vec3 what;           // water, warmth, how high above the ground it may be
+uniform sampler2D noise;
+void main() {
+    float over = spot.z - height_of(ivec2(floor(uv * 1024.0)));
+    if (over > what.z || over < -0.6) discard;                // on something above this ground, or under this roof
+    // (from higher up it reaches less far: as far as it does for someone standing there)
+    float d = length(vec3(uv * 71.68 - spot.xy, max(over - 1.0, 0.0))) / spot.w;
+    if (d >= 1.0) discard;
+    float ragged = 0.55 + 0.9 * textureLod(noise, uv * 48.0 + spot.xy * 0.37, 0.0).r, f = (1.0 - d * d) * (1.0 - d * d) * ragged;
+    color = vec4(what.x * f, 0.0, 0.0, what.y * f);
+})";
+constexpr const char* kRunFragment = "#version 330 core\n" XMAS_WATER R"(
+in vec2 uv;
+out vec4 color;
+uniform sampler2D water, tracks, lay;
+uniform ivec2 start;         // the texel of the map's first cell
+uniform ivec4 part;          // the cells water is let run in
+uniform vec2 torus;
+uniform float dt, lying, dry, snowed;
+vec4 cell(ivec2 c) { return texelFetch(water, (c + start) & 1023, 0); }
+float snow_at(vec2 at) { return textureLod(lay, at, 0.0).r * 0.3 * lying; }
+// Snow still lying holds water back a little: it finds the ways already melted.
+float bed(ivec2 c) {
+    vec2 at = (vec2(c) + 0.5) / 1024.0;
+    return height_of(c) + (1.0 - textureLod(tracks, at + torus, 0.0).r) * min(snow_at(at), 0.06) * 0.2;
+}
+float flow(float high, float low, float w) { return clamp((high - low) * 0.22, 0.0, max(w - 0.0005, 0.0) * 0.22); }
+void main() {
+    ivec2 c = ivec2(floor(uv * 1024.0));
+    vec4 me = cell(c);
+    float h = bed(c), w = me.r, warm = me.a;
+    if (h < -399.9) { color = vec4(0.0); return; }            // nothing there: over the edge
+    float into = 0.0, out_of = 0.0, warm_in = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 n = c + ivec2(i < 2 ? i * 2 - 1 : 0, i < 2 ? 0 : i * 2 - 5);
+        if (any(lessThan(n, part.xy)) || any(greaterThanEqual(n, part.zw))) continue;
+        vec4 other = cell(n);
+        if (w <= 0.0 && other.r <= 0.0) continue;
+        float hn = bed(n), gives = flow(hn + other.r, h + w, other.r);
+        into += gives, warm_in += gives * other.a / max(other.r, 1e-4);
+        out_of += flow(h + w, hn + other.r, w);
+    }
+    warm = max(warm + warm_in - me.a * min(out_of / max(w, 1e-4), 1.0), 0.0);
+    w = max(w + into - out_of, 0.0);
+    // Melting: from what the tracks have there now.
+    // It keeps its own count: the tracks hold too coarse amounts to add a little to. New snow takes from both alike.
+    float from = max(me.g - snowed, 0.0);
+    if (from <= 0.0) from = textureLod(tracks, uv + torus, 0.0).r;
+    float had = me.g > snowed ? from : 0.0;
+    float deep = snow_at(uv), cost = 0.15 + deep * 8.0;
+    float melts = min(min(dt * min(warm * 6.0, 0.9 + warm * 0.5), 1.0 - from), warm / cost); // (the hotter the faster)
+    melts = max(melts, 0.0);
+    warm = max(warm - melts * cost, 0.0) * (1.0 - 0.12 * dt);
+    w += melts * deep * 0.10;                                 // what melted is water now (cold)
+    w = max(w - dt * (0.0002 + w * 0.15), 0.0);
+    color = vec4(min(w, 0.25), melts > 0.0 ? from + melts : had, max(me.b - dry, smoothstep(0.0002, 0.0015, w)), min(warm, 8.0));
+})";
+// What is melted, into the tracks: gone altogether is 1 in both (nothing that is pushed up gets that high: see bare_at). The
+// rim is steep: thinned snow isn't pressed snow, and would look like it.
+constexpr const char* kMeltedFragment = R"(#version 330 core
+in vec2 uv;
+layout(location = 0) out vec4 color;
+layout(location = 1) out vec4 own;
+uniform sampler2D water, noise;
+uniform vec2 torus;
+void main() {
+    float gone = textureLod(water, uv + torus, 0.0).g;
+    gone = clamp(gone + (textureLod(noise, (uv + torus) * 60.0, 0.0).g - 0.5) * 1.6 * gone * (1.0 - gone), 0.0, 1.0);
+    gone = smoothstep(0.5, 0.85, gone);
+    if (gone <= 0.004) discard;
+    color = vec4(gone, smoothstep(0.85, 0.99, gone), 0.0, 0.0);
+    own = color;
+})";
+// Beyond the sharp map: straight into the wide tracks.
+constexpr const char* kFarMeltFragment = R"(#version 330 core
+in vec2 uv;
+out vec4 color;
+uniform vec3 spot;           // place in the wide map, radius: in its size
+uniform float much;
+void main() {
+    float d = length(uv - spot.xy) / spot.z;
+    if (d >= 1.0) discard;
+    color = vec4(much * (1.0 - d * d));
+})";
+// Shared tracks: a rectangle of a texture's cells over the same cells of a tracks map (the higher value stays: MAX blending),
+// at their place in the map's texture (which wraps at its edges: four copies).
+constexpr const char* kSharePutVertex = R"(#version 330 core
+uniform vec2 origin;  // the texel the rectangle starts at
+uniform vec2 extent;  // texels
+uniform float size;   // the map's texels a side
+flat out vec2 start;
+void main() {
+    vec2 c = vec2(gl_VertexID == 1 || gl_VertexID == 2 || gl_VertexID == 4 ? 1.0 : 0.0, gl_VertexID == 2 || gl_VertexID == 4 || gl_VertexID == 5 ? 1.0 : 0.0);
+    start = origin - vec2(gl_InstanceID & 1, gl_InstanceID >> 1) * size;
+    gl_Position = vec4((start + c * extent) / size * 2.0 - 1.0, 0.0, 1.0);
+})";
+constexpr const char* kSharePutFragment = R"(#version 330 core
+out vec4 color;
+uniform sampler2D cells;
+uniform ivec2 from;   // the cell of `cells` the rectangle starts at
+flat in vec2 start;
+void main() { color = texelFetch(cells, ivec2(floor(gl_FragCoord.xy - start)) + from, 0); }
+)";
+constexpr const char* kFlatFragment = R"(#version 330 core
+layout(location = 0) out vec4 color;
+layout(location = 1) out vec4 own;
 uniform float value;
-void main() { color = vec4(value); }
+void main() { color = vec4(value); own = color; }
 )";
 // How the snow lies: deeper where something tall keeps the wind off (most on the side away from the usual wind) and in
 // hollows, thin in the open in places; and the share of open sky above. Worked out once for each place, so it never moves.
@@ -490,6 +608,11 @@ bool GroundMap::init()
     glGenFramebuffers(1, &fb_);
     gaps_ = Renderer::link(kFullVertex, kGapsFragment, "wheel height", log_);
     shrink_tracks_ = Renderer::link(kFullVertex, kShrinkTracksFragment, "track readback", log_);
+    share_put_ = Renderer::link(kSharePutVertex, kSharePutFragment, "shared tracks", log_);
+    pour_ = Renderer::link(kPatchVertex, kPourFragment, "water on the snow", log_);
+    run_ = Renderer::link(kPatchVertex, kRunFragment, "running water", log_);
+    melted_ = Renderer::link(kPatchVertex, kMeltedFragment, "melted snow", log_);
+    far_melt_ = Renderer::link(kPatchVertex, kFarMeltFragment, "melted snow far away", log_);
     glGenBuffers(1, &pack_gaps_);
     glBindBuffer(PIXEL_PACK_BUFFER, pack_gaps_);
     glBufferData(PIXEL_PACK_BUFFER, kSmall * kSmall * 16, nullptr, STREAM_READ);
@@ -512,10 +635,12 @@ bool GroundMap::init()
     small_gaps_ = make_texture(RGBA32F, kSmall, RGBA, FLOAT_TYPE, NEAREST, CLAMP_TO_EDGE);
     small_tracks_ = make_texture(R8, kSmall, RED, UNSIGNED_BYTE, NEAREST, CLAMP_TO_EDGE);
     small_ = make_texture(R32F, kSmall, RED, FLOAT_TYPE, NEAREST, CLAMP_TO_EDGE);
+    share_tile_ = make_texture(RG8, share::kTile, RG, UNSIGNED_BYTE, NEAREST, CLAMP_TO_EDGE);
+    share_wide_ = make_texture(R8, kShareWide, RED, UNSIGNED_BYTE, NEAREST, CLAMP_TO_EDGE);
     glBindTexture(TEXTURE_2D, bound);
     glBindVertexArray(vao);
     glBindBuffer(ARRAY_BUFFER, buffer);
-    if (!gaps_ || !small_gaps_ || !shrink_tracks_ || !small_tracks_ || !clear_ || !next_ground_ || !next_lay_ || !next_far_ || !heights_ || !press_ || !fill_ || !shrink_ || !bake_ || !lay_ || !far_ || !widen_ || !wide_tracks_ || !vao_ || !fb_ || !ground_ || !movers_tex_ || !tracks_ || !small_)
+    if (!gaps_ || !small_gaps_ || !shrink_tracks_ || !share_put_ || !share_tile_ || !share_wide_ || !small_tracks_ || !clear_ || !next_ground_ || !next_lay_ || !next_far_ || !heights_ || !press_ || !fill_ || !shrink_ || !bake_ || !lay_ || !far_ || !widen_ || !wide_tracks_ || !vao_ || !fb_ || !ground_ || !movers_tex_ || !tracks_ || !small_)
         fail("the snow map couldn't start");
     return !off_;
 }
@@ -541,7 +666,7 @@ void GroundMap::draw_meshes(const std::vector<MeshDraw>& draws, bool movers, V3 
         const MeshDraw& d = draws[i];
         const char kind = sorted ? mover_[i] : movers_.is_mover(d) ? Movers::moves : Movers::stands;
         if ((kind != Movers::stands) != movers || d.count <= 0 || !d.vertices || !d.indices) continue;
-        if (!sorted && part_of(d) != far_drawing_) continue;
+        if (!sorted && far_drawing_ >= 0 && part_of(d) != far_drawing_) continue;
         float m[16];
         std::memcpy(m, d.world, sizeof m);
         m[12] = float(double(d.world[12]) - origin.x);
@@ -550,7 +675,7 @@ void GroundMap::draw_meshes(const std::vector<MeshDraw>& draws, bool movers, V3 
         if (!std::isfinite(m[12] + m[13] + m[14])) continue;
         if (movers && (std::fabs(m[12]) > kSize || std::fabs(m[14]) > kSize)) continue;
         if (movers && rolling != (kind == Movers::rolls)) glUniform1i(rolls, rolling = kind == Movers::rolls);
-        if (movers && scraping != int(ways_[i].scrapes)) glUniform1i(scrapes, scraping = ways_[i].scrapes);
+        if (const int now = sorted && ways_[i].scrapes; movers && scraping != now) glUniform1i(scrapes, scraping = now);
         if (vertices != d.vertices) {
             vertices = d.vertices;
             glBindBuffer(ARRAY_BUFFER, vertices);
@@ -562,11 +687,12 @@ void GroundMap::draw_meshes(const std::vector<MeshDraw>& draws, bool movers, V3 
         if (sweep && sorted) steps = std::clamp(int(std::ceil(len(ways_[i].moved) / 0.10)), 1, 16);
         if (steps > 1 && (extra -= steps) < 0) steps = 1;
         const float end[3] = {m[12], m[13], m[14]};
+        const V3 moved = steps > 1 ? ways_[i].moved : V3{};
         for (int s = steps - 1; s >= 0; --s) {
             const float back = float(s) / float(steps);
-            m[12] = end[0] - float(ways_.empty() ? 0 : ways_[i % ways_.size()].moved.x) * back;
-            m[13] = end[1] - float(ways_.empty() ? 0 : ways_[i % ways_.size()].moved.y) * back;
-            m[14] = end[2] - float(ways_.empty() ? 0 : ways_[i % ways_.size()].moved.z) * back;
+            m[12] = end[0] - float(moved.x) * back;
+            m[13] = end[1] - float(moved.y) * back;
+            m[14] = end[2] - float(moved.z) * back;
             glUniformMatrix4fv(world, 1, 0, m);
             glDrawElements(TRIANGLES, d.count, UNSIGNED_SHORT, reinterpret_cast<const void*>(uintptr_t(uint32_t(d.first)) * 2));
         }
@@ -609,6 +735,322 @@ void GroundMap::glass(const std::vector<MeshDraw>& glass, V3 offset)
     if (far_parts_.glass_done()) far_complete();
 }
 
+// --- tracks shared through the server ------------------------------------------------------------------------------
+// A shared tile x covers world sharp cells [x * 256, x * 256 + 256) (as z); the sharp tracks texture holds world cell c at
+// texel (c + kSharpCells / 2) mod kSharpCells, the wide one wide cell w at (w + kTrackCells / 2) mod kTrackCells.
+namespace {
+constexpr long long kShareCells = share::kTile;
+static_assert(kShareCells * GroundMap::kCell / GroundMap::kWideCell > 79.999 && kShareCells * GroundMap::kCell / GroundMap::kWideCell < 80.001);
+uint64_t share_key(long long x, long long z) { return share::tile_key(int32_t(x), int32_t(z)); }
+using share::floor_div;
+struct Span {
+    long long a0, a1, b0, b1; // [a0, a1) x [b0, b1)
+    bool empty() const { return a0 >= a1 || b0 >= b1; }
+};
+Span cut(const Span& a, const Span& b) { return {std::max(a.a0, b.a0), std::min(a.a1, b.a1), std::max(a.b0, b.b0), std::min(a.b1, b.b1)}; }
+bool inside(const Span& a, const Span& b) { return a.a0 >= b.a0 && a.a1 <= b.a1 && a.b0 >= b.b0 && a.b1 <= b.b1; }
+} // namespace
+
+void GroundMap::mark_pressed(const double (&lo)[2], const double (&hi)[2])
+{
+    const long long corner_x = cx_ - kSharpCells / 2, corner_z = cz_ - kSharpCells / 2;
+    const long long x0 = share::tile_of(corner_x + (long long)std::floor(lo[0] / kCell)),
+                    x1 = share::tile_of(corner_x + (long long)std::floor(hi[0] / kCell)),
+                    z0 = share::tile_of(corner_z + (long long)std::floor(lo[1] / kCell)),
+                    z1 = share::tile_of(corner_z + (long long)std::floor(hi[1] / kCell));
+    for (long long z = z0; z <= z1; ++z)
+        for (long long x = x0; x <= x1; ++x)
+            if (share::tile_in_reach(int32_t(x), int32_t(z))) dirty_.emplace(share_key(x, z), share_clock_);
+}
+
+void GroundMap::with_own(bool own_only)
+{
+    glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT1, TEXTURE_2D, own_, 0);
+    own_attached_ = true;
+    const GLenum buffers[2] = {own_only ? NONE : COLOR_ATTACHMENT0, COLOR_ATTACHMENT1};
+    glDrawBuffers(2, buffers);
+}
+
+void GroundMap::read_pressed(long long wx, long long wz, bool leaving)
+{
+    if (!own_) return;
+    const Span window{wx - kSharpCells / 2, wx + kSharpCells / 2, wz - kSharpCells / 2, wz + kSharpCells / 2};
+    const Span now{cx_ - kSharpCells / 2, cx_ + kSharpCells / 2, cz_ - kSharpCells / 2, cz_ + kSharpCells / 2};
+    GLint row = 0, align = 4, skip_rows = 0, skip_pixels = 0, pack = 0, read_fb = 0;
+    bool saved = false;
+    int started = 0;
+    for (auto it = dirty_.begin(); it != dirty_.end();) {
+        const long long x = int32_t(uint32_t(it->first >> 32)), z = int32_t(uint32_t(it->first));
+        const Span tile{x * kShareCells, x * kShareCells + kShareCells, z * kShareCells, z * kShareCells + kShareCells};
+        const Span part = cut(tile, window);
+        if (part.empty()) { // out of the map: its cells are gone (a tile that left before it was read: see `leaving`)
+            it = dirty_.erase(it);
+            continue;
+        }
+        if (leaving) {
+            if (inside(part, now)) { ++it; continue; } // (all of it stays: read as usual)
+        } else {
+            const auto due = read_at_.find(it->first);
+            // (one a frame, each tile twice a second at most, every 2 s while reads find nothing new there: someone standing
+            // about presses again every frame)
+            if (started >= 1 || reads_.size() >= 8 || (due != read_at_.end() && share_clock_ < due->second)) { ++it; continue; }
+        }
+        if (!saved) {
+            saved = true;
+            glGetIntegerv(PACK_ROW_LENGTH, &row);
+            glGetIntegerv(PACK_ALIGNMENT, &align);
+            glGetIntegerv(PACK_SKIP_ROWS, &skip_rows);
+            glGetIntegerv(PACK_SKIP_PIXELS, &skip_pixels);
+            glGetIntegerv(PIXEL_PACK_BUFFER_BINDING, &pack);
+            glGetIntegerv(READ_FRAMEBUFFER_BINDING, &read_fb);
+            glPixelStorei(PACK_ROW_LENGTH, share::kTile);
+            glPixelStorei(PACK_ALIGNMENT, 1);
+            glPixelStorei(PACK_SKIP_ROWS, 0);
+            glPixelStorei(PACK_SKIP_PIXELS, 0);
+            glBindFramebuffer(READ_FRAMEBUFFER, fb_);
+            glFramebufferTexture2D(READ_FRAMEBUFFER, COLOR_ATTACHMENT1, TEXTURE_2D, 0, 0);
+            own_attached_ = false;
+            glFramebufferTexture2D(READ_FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, own_, 0);
+            glReadBuffer(COLOR_ATTACHMENT0);
+        }
+        GLuint buffer = 0;
+        if (!free_reads_.empty()) {
+            buffer = free_reads_.back(), free_reads_.pop_back();
+            glBindBuffer(PIXEL_PACK_BUFFER, buffer);
+        } else {
+            glGenBuffers(1, &buffer);
+            glBindBuffer(PIXEL_PACK_BUFFER, buffer);
+            glBufferData(PIXEL_PACK_BUFFER, intptr_t(share::kBytes), nullptr, STREAM_READ);
+        }
+        // The part in the map, at its place in the tile's cells (the tile's texels never wrap: its corner is a multiple of 256).
+        const int tx = int((part.a0 + kSharpCells / 2) & (kSharpCells - 1)), tz = int((part.b0 + kSharpCells / 2) & (kSharpCells - 1));
+        const int ox = int(part.a0 - tile.a0), oz = int(part.b0 - tile.b0), w = int(part.a1 - part.a0), h = int(part.b1 - part.b0);
+        glReadPixels(tx, tz, w, h, RG, UNSIGNED_BYTE, reinterpret_cast<void*>(intptr_t(2 * (size_t(oz) * share::kTile + size_t(ox)))));
+        reads_.push_back({int32_t(x), int32_t(z), ox, oz, w, h, buffer, glFenceSync(SYNC_GPU_COMMANDS_COMPLETE, 0)});
+        read_at_[it->first] = share_clock_ + 0.5;
+        it = dirty_.erase(it);
+        ++started;
+    }
+    if (saved) {
+        glBindFramebuffer(READ_FRAMEBUFFER, fb_);
+        glFramebufferTexture2D(READ_FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, 0, 0);
+        glBindFramebuffer(READ_FRAMEBUFFER, GLuint(read_fb));
+        glBindBuffer(PIXEL_PACK_BUFFER, GLuint(pack));
+        glPixelStorei(PACK_ROW_LENGTH, row);
+        glPixelStorei(PACK_ALIGNMENT, align);
+        glPixelStorei(PACK_SKIP_ROWS, skip_rows);
+        glPixelStorei(PACK_SKIP_PIXELS, skip_pixels);
+    }
+    if (read_at_.size() > 4096) read_at_.clear(); // (only a pace: forgetting it costs a read)
+}
+
+void GroundMap::take_pressed(std::vector<PressedTile>& out)
+{
+    out.clear();
+    if (reads_.empty()) return;
+    GLint pack = 0;
+    glGetIntegerv(PIXEL_PACK_BUFFER_BINDING, &pack);
+    for (auto it = reads_.begin(); it != reads_.end();) {
+        const GLenum state = glClientWaitSync(it->fence, 0, 0);
+        if (state != ALREADY_SIGNALED && state != CONDITION_SATISFIED) {
+            ++it;
+            continue;
+        }
+        glBindBuffer(PIXEL_PACK_BUFFER, it->buffer);
+        if (const void* data = glMapBufferRange(PIXEL_PACK_BUFFER, 0, intptr_t(share::kBytes), MAP_READ_BIT)) {
+            PressedTile t;
+            t.x = it->x, t.z = it->z;
+            t.cells.assign(share::kBytes, 0); // (only the part read is known: the rest of the buffer is whatever it was)
+            const uint8_t* from = static_cast<const uint8_t*>(data);
+            for (int r = 0; r < it->h; ++r) {
+                const size_t at = 2 * (size_t(it->oz + r) * share::kTile + size_t(it->ox));
+                memcpy(t.cells.data() + at, from + at, size_t(2 * it->w));
+            }
+            glUnmapBuffer(PIXEL_PACK_BUFFER);
+            const uint64_t key = share_key(t.x, t.z);
+            LastRead& last = last_read_[key];
+            if (last.cells == t.cells) {
+                read_at_[key] = share_clock_ + 2; // (nothing new there: a while before the next look)
+            } else {
+                last.cells = t.cells;
+                out.push_back(std::move(t));
+            }
+            last.at = share_clock_;
+            while (last_read_.size() > 32) { // (the longest unread go)
+                auto oldest = last_read_.begin();
+                for (auto l = last_read_.begin(); l != last_read_.end(); ++l)
+                    if (l->second.at < oldest->second.at) oldest = l;
+                last_read_.erase(oldest);
+            }
+        }
+        glDeleteSync(it->fence);
+        if (free_reads_.size() < 8) free_reads_.push_back(it->buffer);
+        else glDeleteBuffers(1, &it->buffer);
+        it = reads_.erase(it);
+    }
+    glBindBuffer(PIXEL_PACK_BUFFER, GLuint(pack));
+}
+
+bool GroundMap::wants_shared(int32_t x, int32_t z, uint32_t version) const
+{
+    if (!init_ || off_ || !valid_) return false;
+    const uint64_t key = share_key(x, z);
+    const Span tile{x * kShareCells, x * kShareCells + kShareCells, z * kShareCells, z * kShareCells + kShareCells};
+    const Span sharp{cx_ - kSharpCells / 2, cx_ + kSharpCells / 2, cz_ - kSharpCells / 2, cz_ + kSharpCells / 2};
+    if (!cut(tile, sharp).empty()) {
+        const auto it = sharp_put_.find(key);
+        if (it == sharp_put_.end() || it->second != version) return true;
+    }
+    if (tiles_valid_) {
+        const Span wide{(tile_x_ - kTiles / 2) * TrackStore::kTile, (tile_x_ + kTiles / 2) * TrackStore::kTile,
+                        (tile_z_ - kTiles / 2) * TrackStore::kTile, (tile_z_ + kTiles / 2) * TrackStore::kTile};
+        const Span spans{x * (long long)kShareWide, x * (long long)kShareWide + kShareWide, z * (long long)kShareWide, z * (long long)kShareWide + kShareWide};
+        if (!cut(spans, wide).empty()) {
+            const auto it = wide_put_.find(key);
+            if (it == wide_put_.end() || it->second != version) return true;
+        }
+    }
+    return false;
+}
+
+void GroundMap::shared_is(int32_t x, int32_t z, uint32_t before, uint32_t after)
+{
+    const uint64_t key = share_key(x, z);
+    for (auto* put : {&sharp_put_, &wide_put_}) {
+        const auto it = put->find(key);
+        if ((it == put->end() ? 0u : it->second) == before) (*put)[key] = after;
+    }
+}
+
+void GroundMap::put_shared(int32_t x, int32_t z, const uint8_t* cells, uint32_t version)
+{
+    if (!init_ || off_ || !valid_) return;
+    const uint64_t key = share_key(x, z);
+    const Span tile{x * kShareCells, x * kShareCells + kShareCells, z * kShareCells, z * kShareCells + kShareCells};
+    const Span sharp{cx_ - kSharpCells / 2, cx_ + kSharpCells / 2, cz_ - kSharpCells / 2, cz_ + kSharpCells / 2};
+    const Span in_sharp = cut(tile, sharp);
+    const auto sp = sharp_put_.find(key);
+    const bool to_sharp = !in_sharp.empty() && (sp == sharp_put_.end() || sp->second != version);
+    Span in_wide{0, 0, 0, 0};
+    const Span spans{x * (long long)kShareWide, x * (long long)kShareWide + kShareWide, z * (long long)kShareWide, z * (long long)kShareWide + kShareWide};
+    if (tiles_valid_)
+        in_wide = cut(spans, Span{(tile_x_ - kTiles / 2) * TrackStore::kTile, (tile_x_ + kTiles / 2) * TrackStore::kTile,
+                                  (tile_z_ - kTiles / 2) * TrackStore::kTile, (tile_z_ + kTiles / 2) * TrackStore::kTile});
+    const auto wp = wide_put_.find(key);
+    const bool to_wide = !in_wide.empty() && (wp == wide_put_.end() || wp->second != version);
+    if (!to_sharp && !to_wide) return;
+
+    static constexpr GLenum kState[5] = {PIXEL_UNPACK_BUFFER_BINDING, UNPACK_ALIGNMENT, UNPACK_ROW_LENGTH, UNPACK_SKIP_ROWS, UNPACK_SKIP_PIXELS};
+    GLint state[5] = {};
+    for (int i = 0; i < 5; ++i) glGetIntegerv(kState[i], &state[i]);
+    glBindBuffer(PIXEL_UNPACK_BUFFER, 0);
+    for (int i = 1; i < 5; ++i) glPixelStorei(kState[i], i == 1 ? 1 : 0);
+    glBindFramebuffer(DRAW_FRAMEBUFFER, fb_);
+    glDisable(DEPTH_TEST);
+    glDisable(CULL_FACE);
+    glDisable(SCISSOR_TEST);
+    glDisable(STENCIL_TEST);
+    glDepthMask(0);
+    glColorMask(1, 1, 1, 1);
+    glEnable(BLEND);
+    glBlendEquationSeparate(MAX_OP, MAX_OP);
+    glBindVertexArray(empty_vao_);
+    glUseProgram(share_put_);
+    glActiveTexture(TEXTURE0);
+    glUniform1i(u(share_put_, "cells"), 0);
+    auto draw = [&](GLuint into, int size, long long origin_a, long long origin_b, const Span& rect, long long from_a, long long from_b) {
+        if (!target(into, 0)) return false;
+        glViewport(0, 0, size, size);
+        glUniform2f(u(share_put_, "origin"), float((origin_a % size + size) % size), float((origin_b % size + size) % size));
+        glUniform2f(u(share_put_, "extent"), float(rect.a1 - rect.a0), float(rect.b1 - rect.b0));
+        glUniform1f(u(share_put_, "size"), float(size));
+        glUniform2i(u(share_put_, "from"), int(from_a), int(from_b));
+        glDrawArraysInstanced(TRIANGLES, 0, 6, 4);
+        return true;
+    };
+    bool ok = true;
+    if (to_sharp) {
+        glBindTexture(TEXTURE_2D, share_tile_);
+        glTexSubImage2D(TEXTURE_2D, 0, 0, 0, share::kTile, share::kTile, RG, UNSIGNED_BYTE, cells);
+        ok = draw(tracks_, kSharpCells, in_sharp.a0 + kSharpCells / 2, in_sharp.b0 + kSharpCells / 2, in_sharp, in_sharp.a0 - tile.a0, in_sharp.b0 - tile.b0);
+        if (ok) sharp_put_[key] = version, tracks_changed_ = true;
+    }
+    if (ok && to_wide) {
+        // The wide cells: the mean of the pressed values of the sharp cells whose centres fall in each.
+        uint8_t wide[kShareWide * kShareWide];
+        for (int j = 0; j < kShareWide; ++j)
+            for (int i = 0; i < kShareWide; ++i) {
+                const int a0 = int(std::ceil(i * 3.2 - 0.5)), a1 = int(std::ceil((i + 1) * 3.2 - 0.5));
+                const int b0 = int(std::ceil(j * 3.2 - 0.5)), b1 = int(std::ceil((j + 1) * 3.2 - 0.5));
+                unsigned sum = 0, n = 0;
+                for (int b = b0; b < b1; ++b)
+                    for (int a = a0; a < a1; ++a) sum += cells[2 * (size_t(b) * share::kTile + size_t(a))], ++n;
+                wide[j * kShareWide + i] = uint8_t(n ? (sum + n / 2) / n : 0);
+            }
+        glBindTexture(TEXTURE_2D, share_wide_);
+        glTexSubImage2D(TEXTURE_2D, 0, 0, 0, kShareWide, kShareWide, RED, UNSIGNED_BYTE, wide);
+        ok = draw(wide_tracks_, kTrackCells, in_wide.a0 + kTrackCells / 2, in_wide.b0 + kTrackCells / 2, in_wide, in_wide.a0 - spans.a0, in_wide.b0 - spans.b0);
+        if (ok) wide_put_[key] = version, tracks_changed_ = true;
+    }
+    glBindTexture(TEXTURE_2D, 0);
+    for (int i = 1; i < 5; ++i) glPixelStorei(kState[i], state[i]);
+    glBindBuffer(PIXEL_UNPACK_BUFFER, GLuint(state[0]));
+    target(0, 0);
+    if (!ok) fail("the shared tracks can't be drawn");
+}
+
+void GroundMap::forget_sharp(long long old_cx, long long old_cz, bool all)
+{
+    ++share_epoch_;
+    if (all) return sharp_put_.clear();
+    const Span now{cx_ - kSharpCells / 2, cx_ + kSharpCells / 2, cz_ - kSharpCells / 2, cz_ + kSharpCells / 2};
+    const Span before{old_cx - kSharpCells / 2, old_cx + kSharpCells / 2, old_cz - kSharpCells / 2, old_cz + kSharpCells / 2};
+    for (auto it = sharp_put_.begin(); it != sharp_put_.end();) {
+        const long long x = int32_t(uint32_t(it->first >> 32)), z = int32_t(uint32_t(it->first));
+        const Span here = cut(Span{x * kShareCells, x * kShareCells + kShareCells, z * kShareCells, z * kShareCells + kShareCells}, now);
+        // Only the part of the tile that was in the map before kept its cells; anything that came in is the wide map's now.
+        if (here.empty() || !inside(here, before)) it = sharp_put_.erase(it);
+        else ++it;
+    }
+}
+
+void GroundMap::forget_wide(long long x, long long z)
+{
+    ++share_epoch_;
+    // The shared tiles over wide tile (x, z): its wide cells [x * 256, x * 256 + 256) are under shared tiles of 80 of them.
+    const long long x0 = floor_div(x * TrackStore::kTile, kShareWide), x1 = floor_div(x * TrackStore::kTile + TrackStore::kTile - 1, kShareWide);
+    const long long z0 = floor_div(z * TrackStore::kTile, kShareWide), z1 = floor_div(z * TrackStore::kTile + TrackStore::kTile - 1, kShareWide);
+    for (long long b = z0; b <= z1; ++b)
+        for (long long a = x0; a <= x1; ++a) wide_put_.erase(share_key(a, b));
+}
+
+void GroundMap::forget_shared()
+{
+    ++share_epoch_;
+    sharp_put_.clear(), wide_put_.clear(), dirty_.clear(), read_at_.clear();
+    for (const SharedRead& r : reads_) glDeleteSync(r.fence), glDeleteBuffers(1, &r.buffer);
+    reads_.clear();
+    last_read_.clear();
+}
+
+void GroundMap::tiles_near(V3 eye, double radius, std::vector<std::pair<int32_t, int32_t>>& out)
+{
+    out.clear();
+    const double size = share::kTileMetres;
+    const long long cx = (long long)std::floor(eye.x / size), cz = (long long)std::floor(eye.z / size);
+    const long long r = (long long)std::ceil(radius / size) + 1;
+    std::vector<std::pair<double, std::pair<int32_t, int32_t>>> found;
+    for (long long z = cz - r; z <= cz + r; ++z)
+        for (long long x = cx - r; x <= cx + r; ++x) {
+            const double dx = std::max({double(x) * size - eye.x, 0.0, eye.x - double(x + 1) * size});
+            const double dz = std::max({double(z) * size - eye.z, 0.0, eye.z - double(z + 1) * size});
+            const double d = std::sqrt(dx * dx + dz * dz);
+            if (d <= radius && share::tile_in_reach(int32_t(x), int32_t(z))) found.push_back({d, {int32_t(x), int32_t(z)}});
+        }
+    std::sort(found.begin(), found.end());
+    for (const auto& f : found) out.push_back(f.second);
+}
+
 void GroundMap::new_world()
 {
     movers_ = Movers{};
@@ -630,10 +1072,17 @@ void GroundMap::melt()
     for (const Kept& k : kept_) // (several share a buffer and a fence: the last one of them has it)
         if (k.fence) glDeleteSync(k.fence), glDeleteBuffers(1, &k.buffer);
     kept_.clear();
+    forget_shared();
+    water_left_ = 0, poured.clear(), far_heat_.clear();
+    held_feet_.clear(), held_poured_.clear(), held_dt_ = tracks_dt_ = 0, stepped_ = to_press_.due = false;
 }
 
 bool GroundMap::target(unsigned color, unsigned depth)
 {
+    if (own_attached_) { // (with_own()'s: never left on, its size differs)
+        glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT1, TEXTURE_2D, 0, 0);
+        own_attached_ = false;
+    }
     glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, color, 0);
     glFramebufferTexture2D(DRAW_FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, depth, 0);
     const GLenum buffers[1] = {color ? COLOR_ATTACHMENT0 : NONE};
@@ -729,6 +1178,7 @@ void GroundMap::follow_tiles(V3 eye)
             if (!tiles_valid_) slot = {};
             if (slot.used && slot.x == x && slot.z == z) continue;
             changes.push_back({&slot, x, z, {sx * TrackStore::kTile, sz * TrackStore::kTile}});
+            forget_wide(x, z); // (shared tiles over it: put again)
             leaving += slot.used && slot.pressed;
         }
     tile_x_ = tx, tile_z_ = tz, tiles_valid_ = true;
@@ -800,58 +1250,91 @@ bool GroundMap::frame(const std::vector<MeshDraw>& draws, const std::vector<Mesh
                bool press)
 {
     if (!init()) return false;
-    take_heights();
-    if ((draws.empty() && !valid_) || !noise) return valid_; // (none from high up: the far map and the wide tracks go on)
-    const bool grew = movers_.sort(draws, offset, dt, mover_, &ways_);
-    sorted_ = &draws;
-    const long long old_x = cx_, old_z = cz_;
-    ground_age_ += dt, far_age_ += dt;
-    if (len(eye - last_eye_) > 80) known_ground_ = false;
-    last_eye_ = eye;
-    if (double y = 0; height(eye, y) && y < eye.y + 1) known_ground_ = true, ground_y_ = y;
-    movers_base_ = std::floor(eye.y);
+    // At high frame rates the work is shared out over two frames: what moves is looked at in one (a step), its tracks are
+    // pressed and what stands is drawn in the next. As if the frame rate were half of it, at about half the cost, and never
+    // all of it at once.
+    held_dt_ += dt, tracks_dt_ += dt;
+    held_feet_.insert(held_feet_.end(), feet.begin(), feet.end());
+    // (what is hot is there again in every frame, at the same place until the game's next tick)
+    for (const MeltSpot& m : poured) {
+        const auto same = m.water > 0 ? held_poured_.end() : std::find_if(held_poured_.begin(), held_poured_.end(), [&](const MeltSpot& h) {
+            return h.water <= 0 && h.radius == m.radius && h.at.x == m.at.x && h.at.y == m.at.y && h.at.z == m.at.z;
+        });
+        if (same != held_poured_.end()) same->heat += m.heat;
+        else held_poured_.push_back(m);
+    }
+    poured.clear();
+    turns_ = dt > 0 && dt < kQuickFrame;
+    if (turns_ && valid_ && stepped_ && noise && !out_of_map(eye)) {
+        stepped_ = false;
+        return between(draws, wide, eye, offset, noise, lying, dt, refill, press);
+    }
+    stepped_ = true;
+    const double since = std::min(held_dt_, 0.25);
+    held_dt_ = 0;
+    return step(draws, wide, eye, offset, noise, lying, since, refill, press);
+}
 
+bool GroundMap::out_of_map(V3 eye) const
+{
+    return std::max(std::fabs(eye.x - double(cx_) * kCell), std::fabs(eye.z - double(cz_) * kCell)) > kSize * 0.4 || std::fabs(ground_base_ - kGroundAbove - eye.y) > 60;
+}
+
+void GroundMap::drawing_state()
+{
     glBindFramebuffer(DRAW_FRAMEBUFFER, fb_);
     glDisable(CULL_FACE);
     glDisable(SCISSOR_TEST);
     glDisable(STENCIL_TEST);
     glEnable(DEPTH_CLAMP);
     glColorMask(1, 1, 1, 1);
-    bool ok = true, shifted = false;
+}
+
+// The frame between two steps: the tracks of what the last one drew, a part of what stands, and what moves fast enough for its
+// last place to show.
+bool GroundMap::between(const std::vector<MeshDraw>& draws, const std::vector<MeshDraw>& wide, V3 eye, V3 offset, unsigned noise, double lying, double dt, double refill, bool press)
+{
+    take_heights();
+    sorted_ = nullptr; // (mover_ and ways_ belong to the last step's draws)
+    drawing_state();
+    bool ok = !to_press_.due || tracks(eye, noise, lying, refill, press);
     std::optional<SnowClock::Span> timed;
     timed.emplace(clock_or_off(clock), SnowClock::stands);
+    ok = ok && standing(draws, eye, offset, noise) && far_away(draws, wide, eye, offset, true);
+    glDisable(DEPTH_TEST);
+    glDepthMask(0);
+    timed.reset();
+    timed.emplace(clock_or_off(clock), SnowClock::movers);
+    if (ok && have_movers_ && fastest_ * dt > 0.10) {
+        movers_base_ = std::floor(eye.y);
+        ok = draw_movers(draws, offset, false);
+    }
+    timed.reset();
+    target(0, 0);
+    if (!ok) fail("the snow map can't be drawn to");
+    return ok;
+}
 
-    // 1. What stands: again when the camera went some way, when something turns out to be a mover, and now and then. Made
-    // beside the old one, a little every frame.
-    const double off_x = std::fabs(eye.x - double(cx_) * kCell), off_z = std::fabs(eye.z - double(cz_) * kCell), off = std::max(off_x, off_z);
-    const bool lost = !valid_ || off > kSize * 0.4 || std::fabs(ground_base_ - kGroundAbove - eye.y) > 60; // elsewhere all at once
-    again_ = again_ || grew;
-    ++frames_, jumps_ += lost && valid_, gaps_drawn_ = false;
-    if (lost) {
-        ok = redraw(draws, eye, offset) && bake(noise, 0, kLayCells);
-        next_step_ = kBakeSteps;
-        again_ = false;
-    } else if (next_step_ < 0) {
-        // (never from nothing while the old one still serves)
-        if (!draws.empty() && (again_ || off > kSnap * 2 * kCell || ground_age_ > 2.0)) {
-            again_ = false;
-            ok = redraw(draws, eye, offset);
-            next_step_ = 0;
-        }
-    } else {
-        ok = bake(noise, next_step_ * (kLayCells / kBakeSteps), kLayCells / kBakeSteps);
-        ++next_step_;
+// What stands, made beside the old map, a little at a time: drawn again when the camera went some way, when something turns out
+// to be a mover, and now and then; then how the snow lies on it.
+bool GroundMap::standing(const std::vector<MeshDraw>& draws, V3 eye, V3 offset, unsigned noise)
+{
+    if (next_step_ >= kBakeSteps) return true;
+    if (next_step_ >= 0) {
+        const int at = next_step_++;
+        return bake(noise, at * (kLayCells / kBakeSteps), kLayCells / kBakeSteps);
     }
-    if (ok && next_step_ == kBakeSteps) {
-        next_step_ = -1, ground_age_ = 0, ++redraws_;
-        std::swap(ground_, next_ground_);
-        std::swap(lay_, next_lay_);
-        shifted = !valid_ || next_cx_ != cx_ || next_cz_ != cz_;
-        cx_ = next_cx_, cz_ = next_cz_, ground_base_ = next_base_;
-        read_back();
-    }
-    // ... and the roofs further away, from the game's shadow maps: a part of the meshes every frame (and the main view's glass
-    // of that part, after the surfaces: glass()).
+    // (never from nothing while the old one still serves)
+    const double off = std::max(std::fabs(eye.x - double(cx_) * kCell), std::fabs(eye.z - double(cz_) * kCell));
+    if (draws.empty() || !(again_ || off > kSnap * 2 * kCell || ground_age_ > 2.0)) return true;
+    again_ = false, next_step_ = 0;
+    return redraw(draws, eye, offset);
+}
+
+// The roofs further away, from the game's shadow maps: a part of the meshes every time (and the main view's glass of that part,
+// after the surfaces: glass()).
+bool GroundMap::far_away(const std::vector<MeshDraw>& draws, const std::vector<MeshDraw>& wide, V3 eye, V3 offset, bool ok)
+{
     if (far_parts_.frame()) far_complete(); // (no glass came last frame)
     if (const int part = far_parts_.draw(ok && !wide.empty()); part >= 0) {
         if (part == 0) next_far_cx_ = cx_, next_far_cz_ = cz_, next_far_base_ = ground_base_;
@@ -863,8 +1346,8 @@ bool GroundMap::frame(const std::vector<MeshDraw>& draws, const std::vector<Mesh
             glDepthMask(1);
             glDisable(BLEND);
             if (part == 0) {
-                const GLfloat far_away[1] = {1};
-                glClearBufferfv(DEPTH, 0, far_away);
+                const GLfloat nothing[1] = {1};
+                glClearBufferfv(DEPTH, 0, nothing);
                 draw_meshes(draws, false, offset, next_far_cx_, next_far_cz_, next_far_base_, kGroundRange, kFarSize * 0.5);
             }
             far_drawing_ = part;
@@ -874,6 +1357,65 @@ bool GroundMap::frame(const std::vector<MeshDraw>& draws, const std::vector<Mesh
     }
     if (!far_parts_.making() && (far_age_ > 4 || std::max(std::fabs(eye.x - double(far_cx_) * kCell), std::fabs(eye.z - double(far_cz_) * kCell)) > 25))
         far_parts_.start();
+    return ok;
+}
+
+// What moves: its top and its underside. sweep: all along its way since the last step.
+bool GroundMap::draw_movers(const std::vector<MeshDraw>& draws, V3 offset, bool sweep)
+{
+    if (!target(movers_tex_, 0)) return false;
+    glViewport(0, 0, kCells, kCells);
+    glDisable(BLEND);
+    const GLfloat nothing[4] = {-1000, -1000, -1000, -1000};
+    glClearBufferfv(COLOR, 0, nothing);
+    glEnable(BLEND);
+    glBlendEquationSeparate(MAX_OP, MAX_OP);
+    draw_meshes(draws, true, offset, cx_, cz_, movers_base_ + 100, 200, kSize * 0.5, sweep);
+    return true;
+}
+
+bool GroundMap::step(const std::vector<MeshDraw>& draws, const std::vector<MeshDraw>& wide, V3 eye, V3 offset, unsigned noise, double lying, double dt, double refill, bool press)
+{
+    take_heights();
+    if ((draws.empty() && !valid_) || !noise) { // (none from high up: the far map and the wide tracks go on)
+        held_feet_.clear(), held_poured_.clear(), tracks_dt_ = 0;
+        return valid_;
+    }
+    drawing_state();
+    bool ok = !to_press_.due || tracks(eye, noise, lying, refill, press); // (no frame came between)
+    const bool grew = movers_.sort(draws, offset, dt, mover_, &ways_);
+    sorted_ = &draws;
+    const long long old_x = cx_, old_z = cz_;
+    ground_age_ += dt, far_age_ += dt, share_clock_ += dt;
+    if (len(eye - last_eye_) > 80) known_ground_ = false;
+    last_eye_ = eye;
+    if (double y = 0; height(eye, y) && y < eye.y + 1) known_ground_ = true, ground_y_ = y;
+    movers_base_ = std::floor(eye.y);
+
+    bool shifted = false;
+    std::optional<SnowClock::Span> timed;
+    timed.emplace(clock_or_off(clock), SnowClock::stands);
+
+    // 1. What stands (in the frames between when they take turns).
+    const bool lost = !valid_ || out_of_map(eye); // elsewhere all at once
+    again_ = again_ || grew;
+    ++frames_, jumps_ += lost && valid_, gaps_drawn_ = false;
+    if (lost) {
+        ok = ok && redraw(draws, eye, offset) && bake(noise, 0, kLayCells);
+        next_step_ = kBakeSteps;
+        again_ = false;
+    } else if (!turns_) {
+        ok = ok && standing(draws, eye, offset, noise);
+    }
+    if (ok && next_step_ == kBakeSteps) {
+        next_step_ = -1, ground_age_ = 0, ++redraws_;
+        std::swap(ground_, next_ground_);
+        std::swap(lay_, next_lay_);
+        shifted = !valid_ || next_cx_ != cx_ || next_cz_ != cz_;
+        cx_ = next_cx_, cz_ = next_cz_, ground_base_ = next_base_;
+        read_back();
+    }
+    if (!turns_) ok = far_away(draws, wide, eye, offset, ok);
     glDisable(DEPTH_TEST);
     glDepthMask(0);
 
@@ -882,21 +1424,12 @@ bool GroundMap::frame(const std::vector<MeshDraw>& draws, const std::vector<Mesh
     timed.emplace(clock_or_off(clock), SnowClock::movers);
     have_movers_ = false;
     for (const char m : mover_) have_movers_ = have_movers_ || m;
-    bool fast = false, scrapers = false;
-    for (const Movers::Way& w : ways_) fast = fast || len(w.moved) > 0.10, scrapers = scrapers || w.scrapes;
-    auto draw_movers = [&](bool sweep) {
-        ok = ok && target(movers_tex_, 0);
-        if (ok) {
-            glViewport(0, 0, kCells, kCells);
-            glDisable(BLEND);
-            const GLfloat nothing[4] = {-1000, -1000, -1000, -1000};
-            glClearBufferfv(COLOR, 0, nothing);
-            glEnable(BLEND);
-            glBlendEquationSeparate(MAX_OP, MAX_OP);
-            draw_meshes(draws, true, offset, cx_, cz_, movers_base_ + 100, 200, kSize * 0.5, sweep);
-        }
-    };
-    if (have_movers_) draw_movers(fast);
+    double most = 0;
+    bool scrapers = false;
+    for (const Movers::Way& w : ways_) most = std::max(most, len(w.moved)), scrapers = scrapers || w.scrapes;
+    fastest_ = dt > 1e-4 ? most / dt : 0;
+    const bool fast = most > 0.10;
+    if (have_movers_) ok = ok && draw_movers(draws, offset, fast);
     if (ok && have_movers_ && press && target(small_gaps_, 0)) {
         glViewport(0, 0, kSmall, kSmall);
         glDisable(BLEND);
@@ -928,17 +1461,62 @@ bool GroundMap::frame(const std::vector<MeshDraw>& draws, const std::vector<Mesh
         gaps_drawn_ = true;
     }
 
-    // 3. Tracks.
+    // 3. Tracks: in the next frame when they take turns, unless the map has moved (its new edge is empty until then).
     timed.reset();
-    timed.emplace(clock_or_off(clock), SnowClock::tracks);
+    to_press_ = {};
+    to_press_.due = true, to_press_.shifted = shifted, to_press_.scrapers = scrapers;
+    to_press_.old_x = old_x, to_press_.old_z = old_z;
+    auto mix = [&key = to_press_.key](const void* p, size_t size) {
+        for (size_t k = 0; k < size; ++k) key = (key ^ static_cast<const uint8_t*>(p)[k]) * 1099511628211ull;
+    };
+    mix(&offset, sizeof offset), mix(&scrapers, sizeof scrapers), mix(&have_movers_, sizeof have_movers_);
+    for (size_t i = 0; i < draws.size(); ++i) {
+        if (!mover_[i]) continue;
+        const MeshDraw& d = draws[i];
+        const bool scrapes = i < ways_.size() && ways_[i].scrapes;
+        mix(&mover_[i], 1), mix(&scrapes, 1), mix(&d.vertices, sizeof d.vertices), mix(&d.first, sizeof d.first), mix(&d.count, sizeof d.count),
+            mix(d.world, sizeof d.world);
+        to_press_.include(double(d.world[12]) - offset.x - corner_of(cx_), double(d.world[14]) - offset.z - corner_of(cz_), 14);
+    }
+    if (ok && (!turns_ || shifted)) ok = tracks(eye, noise, lying, refill, press);
+    // For the picture: only where they are now. (Not yet when the tracks are still to be pressed from it.)
+    if (ok && have_movers_ && !to_press_.due && most > (turns_ ? 0.20 : 0.10)) ok = draw_movers(draws, offset, false);
+    target(0, 0);
+    if (!ok) {
+        fail("the snow map can't be drawn to");
+        return false;
+    }
+    valid_ = true;
+    if (!logged_ && movers_.count()) {
+        logged_ = true;
+        char text[160];
+        snprintf(text, sizeof text, "snow: the snow map works: %zu meshes around, %zu of them can move", draws.size(), movers_.count());
+        log_(text);
+    }
+    return true;
+}
+
+// Presses the tracks of what the last step drew (to_press_) and of the feet since, snows them in, and lets water melt them.
+bool GroundMap::tracks(V3 eye, unsigned noise, double lying, double refill, bool press)
+{
+    const SnowClock::Span timed(clock_or_off(clock), SnowClock::tracks);
+    ToPress in = to_press_;
+    to_press_.due = false;
+    const bool shifted = in.shifted, scrapers = in.scrapers;
+    const long long old_x = in.old_x, old_z = in.old_z;
+    const double dt = std::min(tracks_dt_, 0.25);
+    const std::vector<Footprint> feet = std::exchange(held_feet_, {});
+    tracks_dt_ = 0;
+    poured = std::exchange(held_poured_, {});
     const float torus[2] = {float(wrap(double(cx_), kCells) / kCells), float(wrap(double(cz_), kCells) / kCells)};
     const float wide_torus[2] = {float(wrap(double(cx_) * kCell, kWideSize) / kWideSize), float(wrap(double(cz_) * kCell, kWideSize) / kWideSize)};
-    double lo[2] = {1e9, 1e9}, hi[2] = {-1e9, -1e9};
+    double (&lo)[2] = in.lo, (&hi)[2] = in.hi;
     auto unit = [](double metres) { return float(std::clamp(metres / kSize, 0.0, 1.0)); };
     bool filled = false;
-    double fill = 0;
-    if (ok) follow_tiles(eye);
-    ok = ok && target(wide_tracks_, 0);
+    double fill = 0, moved_x = 0, moved_z = 0;
+    bool moved_whole = false;
+    follow_tiles(eye);
+    bool ok = target(wide_tracks_, 0);
     if (ok) {
         glViewport(0, 0, kTrackCells, kTrackCells);
         glBindVertexArray(empty_vao_);
@@ -977,6 +1555,19 @@ bool GroundMap::frame(const std::vector<MeshDraw>& draws, const std::vector<Mesh
         glUniform2fv(u(p, "torus"), 1, to_torus);
         glDrawArraysInstanced(TRIANGLES, 0, 6, 4);
     };
+    // Shared tracks: what was pressed here into own_ as well (made when sharing starts; what leaves the map is sent first).
+    bool own_new = false;
+    if (!sharing && own_) { // (no longer shared: started afresh when it is again)
+        glDeleteTextures(1, &own_);
+        own_ = 0;
+        forget_shared();
+    }
+    if (ok && sharing && !own_) {
+        own_ = make_texture(RG8, kSharpCells, RG, UNSIGNED_BYTE, NEAREST, CLAMP_TO_EDGE);
+        own_new = own_ != 0;
+        if (!own_) log_("snow: the tracks pressed here can't be kept: none are shared");
+    }
+    if (ok && own_ && shifted && !own_new) read_pressed(old_x, old_z, true);
     ok = ok && target(tracks_, 0);
     if (ok) {
         glViewport(0, 0, kSharpCells, kSharpCells);
@@ -991,14 +1582,37 @@ bool GroundMap::frame(const std::vector<MeshDraw>& draws, const std::vector<Mesh
             glDisable(BLEND);
             auto patch_in = [&](float x0, float z0, float x1, float z1) { copy(wide_tracks_, false, torus, wide_torus, x0, z0, x1, z1); };
             const double dx = double(cx_ - old_x) / kCells, dz = double(cz_ - old_z) / kCells;
-            if (!valid_ || std::fabs(dx) >= 1 || std::fabs(dz) >= 1) patch_in(0, 0, 1, 1);
+            const bool whole = !valid_ || std::fabs(dx) >= 1 || std::fabs(dz) >= 1;
+            if (whole) patch_in(0, 0, 1, 1);
             else {
                 if (dx > 0) patch_in(float(1 - dx), 0, 1, 1);
                 if (dx < 0) patch_in(0, 0, float(-dx), 1);
                 if (dz > 0) patch_in(0, float(1 - dz), 1, 1);
                 if (dz < 0) patch_in(0, 0, 1, float(-dz));
             }
+            forget_sharp(old_x, old_z, whole); // (shared tiles where the wide map's cells came in: put again)
+            moved_x = dx, moved_z = dz, moved_whole = whole;
+            if (own_ && !own_new) { // what left the map: nothing pressed here (it was sent above)
+                with_own(true);
+                glUseProgram(fill_);
+                glUniform1f(u(fill_, "value"), 0);
+                auto empty = [&](float x0, float z0, float x1, float z1) { patch(fill_, x0, z0, x1, z1); };
+                if (whole) empty(0, 0, 1, 1);
+                else {
+                    if (dx > 0) empty(float(1 - dx), 0, 1, 1);
+                    if (dx < 0) empty(0, 0, float(-dx), 1);
+                    if (dz > 0) empty(0, float(1 - dz), 1, 1);
+                    if (dz < 0) empty(0, 0, 1, float(-dz));
+                }
+            }
         }
+        if (own_new) {
+            glDisable(SCISSOR_TEST);
+            with_own(true);
+            const float none[4] = {0, 0, 0, 0};
+            glClearBufferfv(COLOR, 1, none);
+        }
+        if (own_) with_own(false);
         glEnable(BLEND);
         tracks_changed_ = tracks_changed_ || filled || shifted;
         if (filled) {
@@ -1010,17 +1624,10 @@ bool GroundMap::frame(const std::vector<MeshDraw>& draws, const std::vector<Mesh
         }
         // Only around what moves and the feet.
         const double corner[2] = {double(cx_) * kCell - kSize * 0.5, double(cz_) * kCell - kSize * 0.5};
-        auto include = [&](double x, double z, double r) {
-            const double at[2] = {x - corner[0], z - corner[1]};
-            if (at[0] < -r || at[1] < -r || at[0] > kSize + r || at[1] > kSize + r) return;
-            for (int k = 0; k < 2; ++k) lo[k] = std::min(lo[k], at[k] - r), hi[k] = std::max(hi[k], at[k] + r);
-        };
-        for (size_t i = 0; i < draws.size(); ++i)
-            if (mover_[i]) include(double(draws[i].world[12]) - offset.x, double(draws[i].world[14]) - offset.z, 14);
         const int n = int(std::min<size_t>(feet.size(), 16));
         float foot[16 * 4] = {}, shape[16 * 4] = {};
         for (int i = 0; i < n; ++i) {
-            include(feet[i].at.x, feet[i].at.z, 0.4);
+            in.include(feet[i].at.x - corner[0], feet[i].at.z - corner[1], 0.4);
             foot[i * 4] = float(feet[i].at.x - corner[0]), foot[i * 4 + 1] = float(feet[i].at.z - corner[1]);
             foot[i * 4 + 2] = feet[i].forward[0], foot[i * 4 + 3] = feet[i].forward[1];
             shape[i * 4] = feet[i].side, shape[i * 4 + 1] = feet[i].apart;
@@ -1028,18 +1635,7 @@ bool GroundMap::frame(const std::vector<MeshDraw>& draws, const std::vector<Mesh
         }
         // Pressed again only when something it is pressed from changed: what moves (to the last bit of where it is), feet,
         // the ground and its snow (redrawn, shifted, filled in), or the depth of the snow by more than 0.2 %.
-        uint64_t key = 1469598103934665603ull;
-        auto mix = [&key](const void* p, size_t size) {
-            for (size_t k = 0; k < size; ++k) key = (key ^ static_cast<const uint8_t*>(p)[k]) * 1099511628211ull;
-        };
-        mix(&offset, sizeof offset), mix(&scrapers, sizeof scrapers), mix(&have_movers_, sizeof have_movers_);
-        for (size_t i = 0; i < draws.size(); ++i) {
-            if (!mover_[i]) continue;
-            const MeshDraw& d = draws[i];
-            const bool scrapes = i < ways_.size() && ways_[i].scrapes;
-            mix(&mover_[i], 1), mix(&scrapes, 1), mix(&d.vertices, sizeof d.vertices), mix(&d.first, sizeof d.first), mix(&d.count, sizeof d.count),
-                mix(d.world, sizeof d.world);
-        }
+        const uint64_t key = in.key;
         const bool again = n > 0 || shifted || filled || press_due_ || redraws_ != press_redraws_ || key != press_key_ ||
                            std::fabs(float(lying) - press_lying_) > 0.002f;
         if (press && hi[0] > lo[0] && (have_movers_ || n) && again) {
@@ -1071,34 +1667,231 @@ bool GroundMap::frame(const std::vector<MeshDraw>& draws, const std::vector<Mesh
             }
             glBlendEquationSeparate(MAX_OP, MAX_OP);
             patch(p, unit(lo[0]), unit(lo[1]), unit(hi[0]), unit(hi[1]));
+            if (own_) mark_pressed(lo, hi);
             ok = target(wide_tracks_, 0);
             if (ok) {
                 glViewport(0, 0, kTrackCells, kTrackCells); // (the wide map's size, not the sharp one's)
                 auto wide_unit = [&](double metres) { return float(0.5 + (std::clamp(metres, 0.0, kSize) - kSize * 0.5) / kWideSize); };
                 copy(tracks_, true, wide_torus, torus, wide_unit(lo[0]), wide_unit(lo[1]), wide_unit(hi[0]), wide_unit(hi[1]));
-                for (auto& row : slots_)
-                    for (Slot& t : row)
-                        t.pressed = t.pressed || (t.used && double(t.x + 1) * kTileSize > corner[0] + lo[0] && double(t.x) * kTileSize < corner[0] + hi[0] &&
-                                                  double(t.z + 1) * kTileSize > corner[1] + lo[1] && double(t.z) * kTileSize < corner[1] + hi[1]);
+                mark_slots(corner[0] + lo[0], corner[1] + lo[1], corner[0] + hi[0], corner[1] + hi[1]);
             }
         }
     }
-    if (ok) read_tracks(dt);
-    timed.reset(); // (the movers' second drawing below is in the map's whole time only)
-    if (ok && have_movers_ && fast) draw_movers(false); // for the picture: only where they are now
-    target(0, 0);
-    if (!ok) {
-        fail("the snow map can't be drawn to");
-        return false;
+    if (ok && shifted) water_moved(moved_x, moved_z, moved_whole, torus);
+    if (ok && (!poured.empty() || water_left_ > 0 || !far_heat_.empty())) {
+        std::vector<MeltSpot> beyond;
+        const double corner[2] = {double(cx_) * kCell - kSize * 0.5, double(cz_) * kCell - kSize * 0.5};
+        std::erase_if(poured, [&](const MeltSpot& m) {
+            const double x = m.at.x - corner[0], z = m.at.z - corner[1];
+            if (x > 0.5 && z > 0.5 && x < kSize - 0.5 && z < kSize - 0.5) return false;
+            if (m.far_too) beyond.push_back(m);
+            return true;
+        });
+        double from[2], to[2]; // of the map
+        if (pour(dt, lying, fill / 255, noise, torus, from, to)) {
+            // The wide tracks, other players and the kept tiles hear of it a few times a second.
+            water_told_ += dt;
+            tracks_changed_ = true;
+            if (water_told_ > 0.25) {
+                water_told_ = 0;
+                if (own_) mark_pressed(from, to);
+                ok = target(wide_tracks_, 0);
+                if (ok) {
+                    glViewport(0, 0, kTrackCells, kTrackCells);
+                    glEnable(BLEND);
+                    glBlendEquationSeparate(MAX_OP, MAX_OP);
+                    auto wide_unit = [&](double metres) { return float(0.5 + (std::clamp(metres, 0.0, kSize) - kSize * 0.5) / kWideSize); };
+                    copy(tracks_, true, wide_torus, torus, wide_unit(from[0]), wide_unit(from[1]), wide_unit(to[0]), wide_unit(to[1]));
+                    mark_slots(corner[0] + from[0], corner[1] + from[1], corner[0] + to[0], corner[1] + to[1]);
+                }
+            }
+        }
+        if (ok) pour_far(beyond, wide_torus);
     }
-    valid_ = true;
-    if (!logged_ && movers_.count()) {
-        logged_ = true;
-        char text[160];
-        snprintf(text, sizeof text, "snow: the snow map works: %zu meshes around, %zu of them can move", draws.size(), movers_.count());
-        log_(text);
+    poured.clear();
+    if (ok) read_tracks(dt);
+    if (ok && own_) read_pressed(cx_, cz_, false);
+    return ok;
+}
+
+// Tiles of the wide tracks with something new between two places (world metres): kept when they go out of reach.
+void GroundMap::mark_slots(double x0, double z0, double x1, double z1)
+{
+    for (auto& row : slots_)
+        for (Slot& t : row)
+            t.pressed = t.pressed || (t.used && double(t.x + 1) * kTileSize > x0 && double(t.x) * kTileSize < x1 && double(t.z + 1) * kTileSize > z0 &&
+                                      double(t.z) * kTileSize < z1);
+}
+
+bool GroundMap::clear_water()
+{
+    const GLfloat none[4] = {0, 0, 0, 0};
+    for (GLuint t : water_) {
+        if (!target(t, 0)) return false;
+        glViewport(0, 0, kWaterCells, kWaterCells);
+        glClearBufferfv(COLOR, 0, none);
     }
     return true;
+}
+
+// The map moved on: what came into it has no water (as own_).
+void GroundMap::water_moved(double dx, double dz, bool whole, const float (&torus)[2])
+{
+    if (!water_[0] || water_left_ <= 0) return;
+    if (whole) {
+        water_left_ = 0;
+        clear_water();
+        return;
+    }
+    for (GLuint t : water_) {
+        if (!target(t, 0)) return;
+        glViewport(0, 0, kWaterCells, kWaterCells);
+        glDisable(BLEND);
+        glBindVertexArray(empty_vao_);
+        glUseProgram(fill_);
+        glUniform1f(u(fill_, "value"), 0);
+        glUniform2fv(u(fill_, "torus"), 1, torus);
+        auto empty = [&](float x0, float z0, float x1, float z1) {
+            glUniform4f(u(fill_, "rect"), x0, z0, x1, z1);
+            glDrawArraysInstanced(TRIANGLES, 0, 6, 4);
+        };
+        if (dx > 0) empty(float(1 - dx), 0, 1, 1);
+        if (dx < 0) empty(0, 0, float(-dx), 1);
+        if (dz > 0) empty(0, float(1 - dz), 1, 1);
+        if (dz < 0) empty(0, 0, 1, float(-dz));
+    }
+}
+
+// lo, hi: the part of the map with water in it, metres. False: there is none (or no more).
+bool GroundMap::pour(double dt, double lying, double snowed, unsigned noise, const float (&torus)[2], double (&lo)[2], double (&hi)[2])
+{
+    if (poured.empty() && water_left_ <= 0) return false;
+    if (!pour_ || !run_ || !melted_) return false;
+    const double corner[2] = {double(cx_) * kCell - kSize * 0.5, double(cz_) * kCell - kSize * 0.5};
+    if (!water_[0]) {
+        for (GLuint& t : water_) t = make_texture(RGBA16F, kWaterCells, RGBA, FLOAT_TYPE, LINEAR, REPEAT);
+        water_left_ = 0;
+    }
+    if (water_left_ <= 0 && !clear_water()) return false;
+    // The part it is let run in: around what was poured, as far as water comes.
+    // (heat alone stays where it is; what it melts runs a little)
+    for (const MeltSpot& m : poured) {
+        const double at[2] = {m.at.x, m.at.z}, kReach = m.water > 0 ? 14 : m.radius + 2;
+        for (int k = 0; k < 2; ++k) {
+            const bool first = water_left_ <= 0;
+            water_lo_[k] = first ? at[k] - kReach : std::min(water_lo_[k], at[k] - kReach);
+            water_hi_[k] = first ? at[k] + kReach : std::max(water_hi_[k], at[k] + kReach);
+        }
+        water_left_ = kWaterStays;
+    }
+    if (poured.empty()) water_left_ -= std::min(dt, 0.25);
+    if (water_left_ <= 0) return false;
+    constexpr double kWaterCell = kSize / kWaterCells;
+    int part[4];
+    for (int k = 0; k < 2; ++k) {
+        part[k] = std::clamp(int(std::floor((water_lo_[k] - corner[k]) / kWaterCell)), 0, kWaterCells);
+        part[2 + k] = std::clamp(int(std::ceil((water_hi_[k] - corner[k]) / kWaterCell)), 0, kWaterCells);
+        lo[k] = part[k] * kWaterCell, hi[k] = part[2 + k] * kWaterCell;
+    }
+    if (part[0] >= part[2] || part[1] >= part[3]) return false; // (left behind)
+    auto patch = [&](GLuint p, double x0, double z0, double x1, double z1) {
+        glUniform4f(u(p, "rect"), float(std::clamp(x0 / kSize, 0.0, 1.0)), float(std::clamp(z0 / kSize, 0.0, 1.0)), float(std::clamp(x1 / kSize, 0.0, 1.0)), float(std::clamp(z1 / kSize, 0.0, 1.0)));
+        glUniform2fv(u(p, "torus"), 1, torus);
+        glDrawArraysInstanced(TRIANGLES, 0, 6, 4);
+    };
+    auto put = [&](GLuint p, int unit, const char* name, GLuint texture) {
+        glActiveTexture(TEXTURE0 + unit);
+        glBindTexture(TEXTURE_2D, texture);
+        glUniform1i(u(p, name), unit);
+    };
+    glBindVertexArray(empty_vao_);
+    if (!poured.empty()) {
+        if (!target(water_[water_now_], 0)) return false;
+        glViewport(0, 0, kWaterCells, kWaterCells);
+        glEnable(BLEND);
+        glBlendEquationSeparate(FUNC_ADD, FUNC_ADD);
+        glBlendFuncSeparate(ONE, ONE, ONE, ONE);
+        glUseProgram(pour_);
+        put(pour_, 0, "ground", ground_);
+        put(pour_, 1, "noise", noise);
+        for (const MeltSpot& m : poured) {
+            const double x = m.at.x - corner[0], z = m.at.z - corner[1], r = m.radius;
+            glUniform4f(u(pour_, "spot"), float(x), float(z), float(m.at.y - ground_base_), m.radius);
+            glUniform3f(u(pour_, "what"), m.water, m.heat, m.high);
+            patch(pour_, x - r, z - r, x + r, z + r);
+        }
+    }
+    // Small steps: water goes a cell a step at most.
+    const int steps = std::clamp(int(std::lround(dt * 120)), 1, 6);
+    water_dry_ += std::min(dt, 0.25) / 70;
+    const double dry = water_dry_ >= 0.002 ? water_dry_ : 0; // (in amounts the texture can hold)
+    water_dry_ -= dry;
+    glDisable(BLEND);
+    glUseProgram(run_);
+    put(run_, 1, "ground", ground_);
+    put(run_, 2, "tracks", tracks_);
+    put(run_, 3, "lay", lay_);
+    glUniform2i(u(run_, "start"), int(std::lround(torus[0] * kWaterCells)), int(std::lround(torus[1] * kWaterCells)));
+    glUniform4i(u(run_, "part"), part[0], part[1], part[2], part[3]);
+    glUniform1f(u(run_, "dt"), float(std::min(dt, 0.1) / steps));
+    glUniform1f(u(run_, "lying"), float(lying));
+    for (int i = 0; i < steps; ++i) {
+        const int next = 1 - water_now_;
+        if (!target(water_[next], 0)) return false;
+        glViewport(0, 0, kWaterCells, kWaterCells);
+        glUniform1f(u(run_, "dry"), i ? 0.0f : float(dry));
+        glUniform1f(u(run_, "snowed"), i ? 0.0f : float(snowed));
+        put(run_, 0, "water", water_[water_now_]);
+        patch(run_, lo[0], lo[1], hi[0], hi[1]);
+        water_now_ = next;
+    }
+    if (!target(tracks_, 0)) return false;
+    if (own_) with_own(false);
+    glViewport(0, 0, kSharpCells, kSharpCells);
+    glEnable(BLEND);
+    glBlendEquationSeparate(MAX_OP, MAX_OP);
+    glUseProgram(melted_);
+    put(melted_, 0, "water", water_[water_now_]);
+    put(melted_, 1, "noise", noise);
+    patch(melted_, lo[0], lo[1], hi[0], hi[1]);
+    return true;
+}
+
+void GroundMap::pour_far(const std::vector<MeltSpot>& beyond, const float (&wide_torus)[2])
+{
+    if (!far_melt_) return;
+    // Warmth comes in amounts too small for the wide tracks: a quarter of a second of it at once.
+    for (const MeltSpot& m : beyond) {
+        MeltSpot* same = nullptr;
+        for (MeltSpot& k : far_heat_)
+            if (len(k.at - m.at) < 0.4) same = &k;
+        if (same) same->heat += m.heat;
+        else if (far_heat_.size() < 256) far_heat_.push_back(m);
+    }
+    far_heat_due_ += 1;
+    if (far_heat_.empty() || far_heat_due_ < 15) return;
+    far_heat_due_ = 0;
+    if (target(wide_tracks_, 0)) {
+        glViewport(0, 0, kTrackCells, kTrackCells);
+        glBindVertexArray(empty_vao_);
+        glEnable(BLEND);
+        glBlendEquationSeparate(FUNC_ADD, FUNC_ADD);
+        glBlendFuncSeparate(ONE, ONE, ONE, ONE);
+        glUseProgram(far_melt_);
+        glUniform2fv(u(far_melt_, "torus"), 1, wide_torus);
+        const double middle[2] = {double(cx_) * kCell, double(cz_) * kCell};
+        for (const MeltSpot& m : far_heat_) {
+            const double x = (m.at.x - middle[0]) / kWideSize + 0.5, z = (m.at.z - middle[1]) / kWideSize + 0.5, r = std::max(double(m.radius), 0.4) / kWideSize;
+            if (x < r || z < r || x > 1 - r || z > 1 - r) continue;
+            glUniform3f(u(far_melt_, "spot"), float(x), float(z), float(r));
+            glUniform1f(u(far_melt_, "much"), std::min(m.heat, 1.0f));
+            glUniform4f(u(far_melt_, "rect"), float(x - r), float(z - r), float(x + r), float(z + r));
+            glDrawArraysInstanced(TRIANGLES, 0, 6, 4);
+            mark_slots(m.at.x - m.radius, m.at.z - m.radius, m.at.x + m.radius, m.at.z + m.radius);
+        }
+        tracks_changed_ = true;
+    }
+    far_heat_.clear();
 }
 
 // The ground's heights for the game's threads, a little late and never waited for.
@@ -1173,6 +1966,7 @@ MapView GroundMap::view(V3 eye) const
     v.torus[0] = float(wrap(double(cx_), kCells) / kCells), v.torus[1] = float(wrap(double(cz_), kCells) / kCells);
     v.far_ground = far_valid_ ? far_ : 0;
     v.wide_tracks = wide_tracks_;
+    v.water = water_left_ > 0 ? water_[water_now_] : 0;
     v.wide_eye[0] = float((eye.x - double(cx_) * kCell) / kWideSize + 0.5), v.wide_eye[1] = float((eye.z - double(cz_) * kCell) / kWideSize + 0.5);
     v.wide_torus[0] = float(wrap(double(cx_) * kCell, kWideSize) / kWideSize), v.wide_torus[1] = float(wrap(double(cz_) * kCell, kWideSize) / kWideSize);
     v.far_eye[0] = float((eye.x - double(far_cx_) * kCell) / kFarSize + 0.5), v.far_eye[1] = float((eye.z - double(far_cz_) * kCell) / kFarSize + 0.5);
@@ -1421,6 +2215,14 @@ void set_depth(unsigned p, const MapView& v, unsigned noise, int unit)
     glBindTexture(TEXTURE_2D, noise);
     glUniform1i(u(p, "depth_noise"), unit);
     glUniform2fv(u(p, "lay_at"), 3, &v.lay_at[0][0]);
+}
+
+void set_water(unsigned p, const MapView& v, int unit)
+{
+    glActiveTexture(TEXTURE0 + unit);
+    glBindTexture(TEXTURE_2D, v.water);
+    glUniform1i(u(p, "map_water"), unit);
+    glUniform1i(u(p, "use_water"), v.water ? 1 : 0);
 }
 
 void set_wide_tracks(unsigned p, const MapView& v, int unit)

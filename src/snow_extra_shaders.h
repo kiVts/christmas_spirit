@@ -13,38 +13,58 @@ namespace xmas {
 // `world` is the camera in the world: x and z wrapped at 1024 m (a multiple of every pattern's size), y the height above the
 // sea. surface_tex (1024 x 1024, tiles): R soft mounds, G grains, B mounds of another kind, A grains of another kind.
 // noise_tex (256 x 256): R and G two soft noises for the air.
-#define XMAS_SURFACE R"(
+#define XMAS_SURFACE XMAS_DISTANCE R"(
 uniform sampler2D noise_tex;
 uniform vec3 world;
 uniform mat4 inv_a;           // clip -> camera-relative point (homogeneous)
 uniform vec3 row3;            // view depth of a camera-relative point: dot(row3, p)
-uniform vec2 log_depth;       // far * C + 1, C (the game's logarithmic depth)
 vec3 view_dir(vec2 ndc) {
     vec4 pn = inv_a * vec4(ndc, -1.0, 1.0), pf = inv_a * vec4(ndc, 1.0, 1.0);
     return normalize(pf.xyz / pf.w - pn.xyz / pn.w);
 }
-float distance_of(float depth, vec3 dir) {
-    return (pow(log_depth.x, depth) - 1.0) / log_depth.y / max(dot(row3, dir), 0.05);
+float distance_of(float depth, vec3 dir) { return distance_along(depth, dir, dot(row3, dir)); }
+// The shaders that store distances also bend the world down from 500 m on: how far, metres.
+float bent_down(vec3 rel) {
+    float past = max(length(rel.xz) - 500.0, 0.0);
+    return depth_ray == 0 ? 0.0 : past * past * 0.0000022;
 }
 )"
 
-// Put in front of kSettleFragment: how the game's surfaces are read (plain or multisampled).
-constexpr const char* kSettleSingle = "#version 330 core\n#define SURFACE sampler2D\n#define READ(t) texelFetch(t, ivec2(gl_FragCoord.xy), 0)\n";
-constexpr const char* kSettleSample0 = "#version 330 core\n#define SURFACE sampler2DMS\n#define READ(t) texelFetch(t, ivec2(gl_FragCoord.xy), 0)\n";
-constexpr const char* kSettlePerSample = "#version 400 core\n#define SURFACE sampler2DMS\n#define READ(t) texelFetch(t, ivec2(gl_FragCoord.xy), gl_SampleID)\n";
+// Dark grey ground (roads, runways) shows through the snow a little; grass, as dark but green, doesn't. Colours are linear.
+#define XMAS_UNDER R"(
+float dark_grey(vec3 c) {
+    float most = max(c.r, max(c.g, c.b)), least = min(c.r, min(c.g, c.b));
+    return (1.0 - smoothstep(0.035, 0.075, most)) * smoothstep(0.15, 0.40, (least + 0.004) / (most + 0.004));
+}
+)"
+// Put in front of kSettleFragment: how the game's surfaces are read (plain or multisampled). A multisampled colour can't be
+// read while it is drawn to: the pass for the first samples goes first and leaves how dark the ground is.
+constexpr const char* kSettleSingle = "#version 330 core\n#define SURFACE sampler2D\n#define READ(t) texelFetch(t, ivec2(gl_FragCoord.xy), 0)\nuniform sampler2D surface_under;\n" XMAS_UNDER
+    "float under() { return dark_grey(READ(surface_under).rgb); }\n";
+// The same straight onto the game's surfaces while they are read (a pixel only its own; see Extras::settle_onto).
+constexpr const char* kSettleOnto = "#version 330 core\n#define ONTO_GAME\n#define SURFACE sampler2D\n#define READ(t) texelFetch(t, ivec2(gl_FragCoord.xy), 0)\nuniform sampler2D surface_under;\n" XMAS_UNDER
+    "float under() { return dark_grey(READ(surface_under).rgb); }\n";
+constexpr const char* kSettleSample0 = "#version 330 core\n#define SURFACE sampler2DMS\n#define READ(t) texelFetch(t, ivec2(gl_FragCoord.xy), 0)\n#define ONLY_UNDER\nuniform sampler2DMS surface_under;\n" XMAS_UNDER
+    "float under() { return dark_grey(READ(surface_under).rgb); }\n";
+constexpr const char* kSettlePerSample = "#version 400 core\n#define SURFACE sampler2DMS\n#define READ(t) texelFetch(t, ivec2(gl_FragCoord.xy), gl_SampleID)\nuniform sampler2D surface_under;\n"
+    "float under() { return texelFetch(surface_under, ivec2(gl_FragCoord.xy), 0).r; }\n";
 
 constexpr const char* kSettleFragment = XMAS_MAP XMAS_DEPTH XMAS_SURFACE R"(
 in vec2 ndc;
 layout(location = 0) out vec4 out_color;   // over the surface colour, premultiplied
-layout(location = 1) out vec4 out_surface; // snow cover and level open ground (see pack); what to add to the normal
+layout(location = 1) out vec4 out_tilt;    // what to add to the normal (see kTiltFragment)
+layout(location = 2) out vec4 out_cover;   // snow cover and level open ground
 uniform SURFACE surface_depth, surface_normal;
 uniform sampler2D surface_tex, map_lay, wide_tracks;
+uniform sampler2D map_water;  // water on the ground: depth, ..., wet (as the tracks lie)
+uniform int use_water;
 uniform vec4 wide_at;         // the camera's place in the wide tracks, where their texture starts
 uniform float settled;        // 0..1
 uniform int people;
 uniform vec4 person[12];      // a ball around each, relative to the camera
 uniform vec4 skin[144];       // twelve places on each body
 uniform float depth_look;     // how strong mounds and tracks look
+uniform float see_through;    // how much dark ground shows
 uniform vec3 to_sun;
 uniform float sun_share;      // how much of the light is direct sun
 uniform float fine_pixel;     // metres a pixel spans at one metre
@@ -58,11 +78,15 @@ float below(vec2 at, vec2 uv, float lod, float deep) {
     // (a print shows even in thin snow; a ridge is lumps piled over the top)
     return mix(mounds, max(deep, 0.045) * 0.95 + mounds * 0.15, press) - smoothstep(0.0, 0.75, ridge) * (0.25 + s.b * 0.9 + s.r * 0.35) * 0.12;
 }
+// The same where no track is near.
+float below_untrodden(vec2 at, float lod, float deep) {
+    vec2 s = textureLod(surface_tex, at / 4.0, max(lod, 0.0)).rg;
+    return ((1.0 - s.r) * 0.036 + (1.0 - s.g) * 0.005) * min(deep * 14.0 + 0.15, 1.0);
+}
+// Melted away altogether (1 in both, see kMeltedFragment; a wheel or a plow leaves a trace of snow): bare ground.
+float bare_at(vec2 track) { return smoothstep(0.94, 0.985, min(track.r, track.g)); }
 // How much of the ground a layer this deep hides.
 float hides(float deep) { return smoothstep(0.0, 0.020, deep); }
-
-// Two shares in one number: the first in 1/31, the second below it.
-float pack(float a, float b) { return floor(clamp(a, 0.0, 1.0) * 31.0 + 0.5) + clamp(b, 0.0, 1.0) * 0.94; }
 
 // A pixel that gets nothing is discarded: it would add nothing to the colour, and the surface is cleared before.
 void main() {
@@ -76,7 +100,7 @@ void main() {
     vec3 dir = view_dir(ndc);
     float dist = distance_of(depth, dir);
     vec3 rel = dir * dist;
-    float keep = (1.0 - smoothstep(3000.0, 8000.0, dist)) * smoothstep(0.15, 0.9, world.y + rel.y);
+    float keep = (1.0 - smoothstep(3000.0, 8000.0, dist)) * smoothstep(0.15, 0.9, world.y + rel.y + bent_down(rel));
     if (keep <= 0.0) discard;
 
     vec2 slope = clamp(-n.xz / n.y, -2.0, 2.0);              // how the surface rises along x and z
@@ -145,27 +169,41 @@ void main() {
         vec2 far_uv = slide * reach / MAP_SIZE;
         vec2 t0 = track_at(uv), t1 = track_at(uv + far_uv * 0.5), t2 = track_at(uv + far_uv);
         bool tracked = max(max(t0.r + t0.g, t1.r + t1.g), t2.r + t2.g) > 0.01;
-        int steps = tracked ? 8 : 3;
         if (!tracked) reach = min(reach, 0.045);
-        float layer = reach / float(steps), z = 0.0, d = below(at, uv, lod, deep), last = d;
-        for (int i = 0; i < steps && z < d; ++i) {
-            last = d;
-            z += layer;
-            d = below(at + slide * z, uv + slide * z / MAP_SIZE, lod, deep);
-        }
-        for (int i = 0; i < (tracked ? 3 : 0) && z >= d; ++i) { // closer to where a track's wall really is
-            float half_way = z - layer * 0.5, h = below(at + slide * half_way, uv + slide * half_way / MAP_SIZE, lod, deep);
-            layer *= 0.5;
-            if (half_way >= h) z = half_way, d = h;
-            else last = h;
+        float layer = reach / (tracked ? 8.0 : 3.0), z = 0.0, d, last;
+        if (tracked) {
+            d = last = below(at, uv, lod, deep);
+            for (int i = 0; i < 8 && z < d; ++i) {
+                last = d;
+                z += layer;
+                d = below(at + slide * z, uv + slide * z / MAP_SIZE, lod, deep);
+            }
+            for (int i = 0; i < 3 && z >= d; ++i) {           // closer to where a track's wall really is
+                float half_way = z - layer * 0.5, h = below(at + slide * half_way, uv + slide * half_way / MAP_SIZE, lod, deep);
+                layer *= 0.5;
+                if (half_way >= h) z = half_way, d = h;
+                else last = h;
+            }
+        } else {
+            d = last = below_untrodden(at, lod, deep);
+            for (int i = 0; i < 3 && z < d; ++i) {
+                last = d;
+                z += layer;
+                d = below_untrodden(at + slide * z, lod, deep);
+            }
         }
         float back = clamp((z - d) / max((z - d) + (last - z + layer), 1e-5), 0.0, 1.0);
         z = max(z - layer * back, 0.0) * relief;
         at += slide * z;
         uv += slide * z / MAP_SIZE;
-        low = below(at, uv, lod, deep);
         float e = max(0.010, span * 1.2);
-        tilt = vec2(below(at + vec2(e, 0.0), uv + vec2(e, 0.0) / MAP_SIZE, lod, deep), below(at + vec2(0.0, e), uv + vec2(0.0, e) / MAP_SIZE, lod, deep)) - low;
+        if (tracked) {
+            low = below(at, uv, lod, deep);
+            tilt = vec2(below(at + vec2(e, 0.0), uv + vec2(e, 0.0) / MAP_SIZE, lod, deep), below(at + vec2(0.0, e), uv + vec2(0.0, e) / MAP_SIZE, lod, deep)) - low;
+        } else {
+            low = below_untrodden(at, lod, deep);
+            tilt = vec2(below_untrodden(at + vec2(e, 0.0), lod, deep), below_untrodden(at + vec2(0.0, e), lod, deep)) - low;
+        }
         tilt /= e;
         tilt = tilt / (1.0 + length(tilt) * 0.5) * 0.85 * relief;
         // Walls of tracks and mounds keep the sun off what is behind them.
@@ -188,37 +226,57 @@ void main() {
         tilt -= rise * settled * 2.2 * (1.0 - smoothstep(35.0, 60.0, dist));
     }
     // Beyond the sharp tracks the wide ones go on.
-    float raw = track > 0.0 ? pressed(uv) * track : 0.0;
+    vec2 track_here = track > 0.0 ? track_at(uv) : vec2(0.0);
+    float raw = track_here.r * track;
     if (ground > 0.0 && known < 1.0) {
         vec2 w = wide_at.xy + rel.xz / 458.752;
         vec2 edge = abs(w - 0.5);
         raw += (1.0 - known) * textureLod(wide_tracks, w + wide_at.zw, 0.0).r * (1.0 - smoothstep(0.42, 0.45, max(edge.x, edge.y)));
     }
     press = smoothstep(0.05, 0.36, raw);
-    float ridge = track > 0.0 ? track_at(uv).g * track * (1.0 - press) : 0.0;
+    float ridge = track_here.g * track * (1.0 - press);
+    float bare = bare_at(track_here) * track;
+    vec4 pool = use_water != 0 && track > 0.0 ? textureLod(map_water, uv + map_eye.zw, 0.0) * track : vec4(0.0);
 
     // What is left of the snow hides the ground or lets it through: deep places turn white first, thin ones last and never
     // quite; a wheel packs it, what is dragged or plows clears it down to a trace.
-    float uneven = grain.r * 0.5 + grain.b * 0.3 + grain.g * 0.2 - 0.5;
-    float weight = smoothstep(0.66, 0.86, raw), rolled = smoothstep(0.46, 0.58, raw);
-    float film = min(deep, 0.0005 + 0.007 * smoothstep(0.35, 0.85, texture(noise_tex, at.yx / 8.0).r));
-    // Wheels roll it flat: a packed layer with the ground showing here and there.
-    float flat_snow = min(deep, 0.005 + 0.013 * texture(noise_tex, at.yx / 8.0).r + deep * 0.05);
-    float left = mix(mix(deep * (1.0 - press * 0.72), flat_snow, rolled), film, weight) + ridge * 0.08 + uneven * mix(0.010, 0.007, weight) * min(deep * 60.0, 1.0);
+    float uneven = grain.r * 0.5 + grain.b * 0.3 + grain.g * 0.2 - 0.5, weight = 0.0, left = deep;
+    if (raw + ridge > 0.0) {                                  // (untouched snow, most of what is seen, is done with here)
+        weight = smoothstep(0.66, 0.86, raw);
+        float patches = textureLod(noise_tex, at.yx / 8.0, max(lod - 3.0, 0.0)).r;
+        float film = min(deep, 0.0005 + 0.007 * smoothstep(0.35, 0.85, patches));
+        // Wheels roll it flat: a packed layer with the ground showing here and there.
+        float flat_snow = min(deep, 0.005 + 0.013 * patches + deep * 0.05);
+        left = mix(mix(deep * (1.0 - press * 0.72), flat_snow, smoothstep(0.46, 0.58, raw)), film, weight) + ridge * 0.08;
+    }
+    left = (left + uneven * mix(0.010, 0.007, weight) * min(deep * 60.0, 1.0)) * (1.0 - bare);
+    float seen = see_through > 0.0 ? under() * ground : 0.0; // (less where it lies deep, not the same everywhere)
+    if (seen > 0.0) seen *= (1.0 - 0.6 * smoothstep(0.06, 0.20, left)) * (0.65 + 0.7 * textureLod(noise_tex, at.yx / 32.0, max(lod - 5.0, 0.0)).r);
     float hold = smoothstep(0.50, 0.72, n.y);
     float cover = hides(left) * hold * keep * smoothstep(0.10, 0.80, open + uneven * 0.3 * (1.0 - open)) * 0.97;
     vec3 snow = mix(vec3(0.76, 0.80, 0.865), vec3(0.89, 0.905, 0.93), clamp(0.35 + uneven * 0.7 + smoothstep(0.02, 0.09, deep) * 0.35 + (turn - 0.5) * 0.3, 0.0, 1.0));
     // Broken lumps: their sides are darker whatever the light.
-    float lumps = smoothstep(0.05, 0.6, ridge);
-    snow *= 1.0 - lumps * (0.10 + 0.26 * smoothstep(0.35, 1.1, length(tilt)) + 0.16 * (1.0 - smoothstep(0.35, 0.65, one.b)));
+    if (ridge > 0.05) snow *= 1.0 - smoothstep(0.05, 0.6, ridge) * (0.10 + 0.26 * smoothstep(0.35, 1.1, length(tilt)) + 0.16 * (1.0 - smoothstep(0.35, 0.65, one.b)));
     snow *= mix(1.0, 0.74, press) * shade * mix(vec3(1.0), vec3(0.93, 0.965, 1.0), 1.0 - shade);
-    // What shows through is wet and dirty: bright road paint doesn't shine through tracks.
-    // (untouched snow that is thin on a steep slope isn't dirt)
-    float reach_wet = ground * keep * open * smoothstep(0.002, 0.012, deep) * mix(hold * hold * (1.0 - side_on), 1.0, press), slush = weight * reach_wet;
-    float wet = mix(1.0, 0.42, reach_wet) * mix(1.0, 0.30, slush);
-    out_color = vec4(snow * cover + vec3(0.021, 0.022, 0.025) * slush * (1.0 - cover), 1.0 - (1.0 - cover) * wet);
-    // Normals stay of length one: the game's lamps blow up on longer ones.
-    out_surface = vec4(pack(cover * ground, keep * open * ground * smoothstep(0.85, 0.95, n.y)), normalize(nl.xyz + vec3(tilt.x, 0.0, tilt.y) * cover) - nl.xyz);
+    snow *= mix(vec3(1.0), vec3(0.60, 0.66, 0.72), smoothstep(0.0, 0.004, pool.r)); // soaked
+    snow *= 1.0 - min(see_through * seen, 0.9);
+    // What shows through thin and packed snow is wet and dirty: bright road paint doesn't shine through tracks. Where the snow
+    // was cleared away the ground is bare, only a little damp. (untouched snow that is thin on a steep slope isn't dirt)
+    float reach_wet = ground * keep * open * smoothstep(0.002, 0.012, deep) * mix(hold * hold * (1.0 - side_on), 1.0, press) * (1.0 - bare);
+    float wet = mix(1.0, mix(0.42, 0.85, weight), reach_wet) * mix(1.0, 0.45, pool.b * bare); // (what melted dries)
+    out_color = vec4(snow * cover, 1.0 - (1.0 - cover) * wet);
+#ifdef ONLY_UNDER
+    out_color = vec4(see_through > 0.0 ? under() : 0.0);
+#endif
+    // Normals stay no longer than one, however the tilt is rounded: the game's lamps blow up on longer ones.
+    bool tilted = dot(tilt * cover, tilt * cover) > 1e-6;
+    vec3 leaning = normalize(nl.xyz + vec3(tilt.x, 0.0, tilt.y) * cover);
+#ifdef ONTO_GAME
+    out_tilt = vec4(tilted ? leaning - nl.xyz : vec3(0.0), 0.0); // (blended as the colour is: alpha 0 adds, 1 replaces)
+#else
+    out_tilt = tilted ? vec4((floor(clamp(leaning * 0.998 - nl.xyz, -1.0, 1.0) * 511.0 + 0.5) + 512.0) / 1023.0, 1.0) : vec4(0.0);
+#endif
+    out_cover = vec4(cover * ground, keep * open * ground * smoothstep(0.85, 0.95, n.y), 0.0, 1.0);
 }
 )";
 
@@ -234,14 +292,14 @@ void main() {
 }
 )";
 
-// The tilt of mounds and tracks, added to the surface normals.
+// The tilt of mounds and tracks, added to the surface normals: in 1/511, 512 for none; alpha 0 where there is none at all.
 constexpr const char* kTiltFragment = R"(#version 330 core
 out vec4 out_tilt;
-uniform sampler2D surface;
+uniform sampler2D tilt;
 void main() {
-    vec4 s = texelFetch(surface, ivec2(gl_FragCoord.xy), 0);
-    if (dot(s.yzw, s.yzw) < 1e-6) discard;
-    out_tilt = vec4(s.yzw, 0.0);
+    vec4 t = texelFetch(tilt, ivec2(gl_FragCoord.xy), 0);
+    if (t.a == 0.0) discard;
+    out_tilt = vec4((floor(t.xyz * 1023.0 + 0.5) - 512.0) / 511.0, 0.0);
 }
 )";
 
@@ -360,7 +418,7 @@ void main() {
     float a = 0.0;
     vec3 white = albedo * (light_ambient + light_moon + light_sun * 0.85);
 
-    vec2 cover = use_surface != 0 && depth < 0.9999 ? vec2(floor(texelFetch(surface, ivec2(gl_FragCoord.xy), 0).r) / 31.0, min(fract(texelFetch(surface, ivec2(gl_FragCoord.xy), 0).r) / 0.94, 1.0)) : vec2(0.0);
+    vec2 cover = use_surface != 0 && depth < 0.9999 ? texelFetch(surface, ivec2(gl_FragCoord.xy), 0).rg : vec2(0.0);
     float ground = cover.g;
     if (ground > 0.02 && drifting > 0.0 && dist < 140.0 && dir.y < -0.004) {
         // Two layers, at 4 and 30 cm: seen from above they slide over each other.

@@ -1,6 +1,8 @@
 // Christmas Spirit: everything around the flakes (see snow_extras.h).
 #include "snow_extras.h"
 
+#include "snow_depth_kind.h"
+
 #include "snow_extra_shaders.h"
 #include "snow_gl.h"
 #include "snow_state.h"
@@ -10,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <utility>
 
 namespace xmas {
 using namespace gl;
@@ -27,7 +30,7 @@ void set_view(GLuint p, const Frame& f, const float* world)
 {
     glUniformMatrix4fv(u(p, "inv_a"), 1, 0, f.inv_a);
     glUniform3fv(u(p, "row3"), 1, f.row3);
-    glUniform2f(u(p, "log_depth"), f.far_plane * f.depth_log_c + 1.0f, f.depth_log_c);
+    set_distance(p, f);
     glUniform3fv(u(p, "world"), 1, world);
 }
 
@@ -180,22 +183,25 @@ bool Extras::init()
     return !broken_;
 }
 
-bool Extras::build_settle(int samples)
+bool Extras::build_settle(int samples, bool onto)
 {
     auto make = [&](unsigned& p, const char* head) {
         if (!p) p = Renderer::link(kFullVertex, (std::string(head) + kSettleFragment).c_str(), "settled snow", log_);
         return p != 0;
     };
-    return samples ? make(settle_first_, kSettleSample0) && make(settle_each_, kSettlePerSample) : make(settle_single_, kSettleSingle);
+    if (samples) return make(settle_first_, kSettleSample0) && make(settle_each_, kSettlePerSample);
+    return onto ? make(settle_onto_, kSettleOnto) : make(settle_single_, kSettleSingle);
 }
 
-void Extras::size_surface(int w, int h)
+void Extras::size_surface(int w, int h, bool own)
 {
-    if (surface_ && w == surface_w_ && h == surface_h_) return;
-    if (surface_) glDeleteTextures(1, &surface_);
-    surface_ = texture(RGBA16F, w, h, RGBA, FLOAT_TYPE, nullptr, NEAREST, CLAMP_TO_EDGE);
-    if (snow_color_) glDeleteTextures(1, &snow_color_);
-    snow_color_ = texture(RGBA16F, w, h, RGBA, FLOAT_TYPE, nullptr, NEAREST, CLAMP_TO_EDGE);
+    if (w != surface_w_ || h != surface_h_)
+        for (GLuint* t : {&cover_tex_, &tilt_tex_, &snow_color_})
+            if (*t) glDeleteTextures(1, t), *t = 0;
+    // As small as they do: what they cost is mostly writing and reading them.
+    if (!cover_tex_) cover_tex_ = texture(RG8, w, h, RG, UNSIGNED_BYTE, nullptr, NEAREST, CLAMP_TO_EDGE);
+    if (own && !tilt_tex_) tilt_tex_ = texture(RGB10_A2, w, h, RGBA, UNSIGNED_BYTE, nullptr, NEAREST, CLAMP_TO_EDGE);
+    if (own && !snow_color_) snow_color_ = texture(RGBA8, w, h, RGBA, UNSIGNED_BYTE, nullptr, NEAREST, CLAMP_TO_EDGE); // (as fine as the game's own colours)
     surface_w_ = w, surface_h_ = h;
 }
 
@@ -220,7 +226,33 @@ void Extras::prepare()
     if (init_) return;
     // (the surface pattern is worked out in the background: not waited for here)
     if (surface_px_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-    if (init()) build_settle(0);
+    if (init()) build_settle(0, false), glTextureBarrier && build_settle(0, true); // (camera screens go the first way)
+}
+
+void Extras::read_depth_kind()
+{
+    GLint program = 0;
+    glGetIntegerv(CURRENT_PROGRAM, &program);
+    if (program <= 0 || (GLuint(program) == depth_program_ && ++depth_checks_ < 1800)) return;
+    if (glGetFragDataLocation(GLuint(program), "gnormal_light_factor_out") < 0) return; // (no surface: says nothing)
+    depth_program_ = GLuint(program), depth_checks_ = 0;
+    GLuint shaders[8] = {};
+    GLsizei count = 0;
+    glGetAttachedShaders(GLuint(program), 8, &count, shaders);
+    bool ray = false;
+    for (int i = 0; i < count && i < 8; ++i) {
+        GLint type = 0, length = 0;
+        glGetShaderiv(shaders[i], SHADER_TYPE, &type);
+        glGetShaderiv(shaders[i], SHADER_SOURCE_LENGTH, &length);
+        if (GLenum(type) != FRAGMENT_SHADER || length <= 1 || length > (4 << 20)) continue;
+        std::string text(size_t(length), '\0');
+        GLsizei got = 0;
+        glGetShaderSource(shaders[i], length, &got, text.data());
+        text.resize(size_t(std::clamp(got, 0, length)));
+        ray = ray || stores_distance(text);
+    }
+    if (ray != depth_ray_) log_(ray ? "snow: a shader mod is on whose depth is a distance (Opal and its kind): read that way" : "snow: the depth is the game's own again");
+    depth_ray_ = ray;
 }
 
 bool Extras::surfaces(Surfaces& s)
@@ -270,10 +302,46 @@ bool Extras::surfaces(Surfaces& s)
     return false;
 }
 
+// Straight onto the game's surfaces, on the game's own framebuffer: nothing is written to be read again, which is most of what
+// the snow costs on a big screen. Every pixel is drawn once and reads only itself, so it may read what it is drawn to. The cover
+// is there only for this one draw. False: it can't be done here.
+bool Extras::settle_onto(const Surfaces& s, const std::function<void(unsigned)>& paint)
+{
+    glBindFramebuffer(DRAW_FRAMEBUFFER, s.framebuffer);
+    GLenum spare = 0;
+    for (int i = 7; i >= 0 && !spare; --i) {
+        GLint type = 0;
+        glGetFramebufferAttachmentParameteriv(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0 + i, ATTACHMENT_OBJECT_TYPE, &type);
+        if (type == 0) spare = COLOR_ATTACHMENT0 + i;
+    }
+    bool ok = spare != 0;
+    if (ok) {
+        glFramebufferTexture2D(DRAW_FRAMEBUFFER, spare, TEXTURE_2D, cover_tex_, 0);
+        const GLenum buffers[3] = {GLenum(s.color_attachment), GLenum(s.normal_attachment), spare};
+        glDrawBuffers(3, buffers);
+        ok = glCheckFramebufferStatus(DRAW_FRAMEBUFFER) == FRAMEBUFFER_COMPLETE;
+        if (ok) {
+            const GLfloat none[4] = {0, 0, 0, 0};
+            glClearBufferfv(COLOR, 2, none);
+            glEnable(BLEND);
+            glBlendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ZERO, ONE);
+            glTextureBarrier();
+            paint(settle_onto_);
+            glTextureBarrier();
+        }
+        glFramebufferTexture2D(DRAW_FRAMEBUFFER, spare, TEXTURE_2D, 0, 0);
+        glDrawBuffers(s.draw_count, s.draw_buffers); // (the game's own, as they were)
+    }
+    glBindFramebuffer(DRAW_FRAMEBUFFER, fb_);
+    return ok;
+}
+
 void Extras::settle(const Surfaces& s, const SettleFrame& f)
 {
     if (settle_off_ || f.settled <= 0.004f || !f.map.ground || !init()) return;
-    if (!build_settle(s.samples)) return fail(settle_off_, "settled snow off");
+    bool onto = f.main_view && !s.samples && onto_game && !onto_off_ && glTextureBarrier && s.framebuffer && s.color_attachment && s.normal_attachment;
+    if (onto && !build_settle(0, true)) onto = false, onto_off_ = true;
+    if (!onto && !build_settle(s.samples, false)) return fail(settle_off_, "settled snow off");
     const GLenum target = s.samples ? TEXTURE_2D_MULTISAMPLE : TEXTURE_2D;
 
     glBindVertexArray(vao_);
@@ -287,17 +355,22 @@ void Extras::settle(const Surfaces& s, const SettleFrame& f)
     glColorMask(1, 1, 1, 1);
     glBlendEquationSeparate(FUNC_ADD, FUNC_ADD);
 
-    auto target_is = [&](GLuint color, GLenum color_target, GLuint surface) {
+    auto target_is = [&](GLuint color, GLenum color_target, bool surface) { // surface: the tilt and the cover too
         glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, color_target, color, 0);
-        glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT1, TEXTURE_2D, surface, 0);
-        const GLenum buffers[2] = {color ? COLOR_ATTACHMENT0 : NONE, surface ? COLOR_ATTACHMENT1 : NONE};
-        glDrawBuffers(2, buffers);
+        glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT1, TEXTURE_2D, surface ? tilt_tex_ : 0, 0);
+        glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0 + 2, TEXTURE_2D, surface ? cover_tex_ : 0, 0);
+        const GLenum buffers[3] = {color ? COLOR_ATTACHMENT0 : NONE, surface ? COLOR_ATTACHMENT1 : NONE, surface ? COLOR_ATTACHMENT0 + 2 : NONE};
+        glDrawBuffers(surface ? 3 : 1, buffers);
         return glCheckFramebufferStatus(DRAW_FRAMEBUFFER) == FRAMEBUFFER_COMPLETE;
     };
     const Frame& v = f.view;
     const float sun = (v.sun[0] + v.sun[1] + v.sun[2]) * std::max(v.to_sun[1], 0.0f), soft = v.ambient[0] + v.ambient[1] + v.ambient[2];
-    auto paint = [&](GLuint p) {
+    // under: the game's colour, or how dark the ground is (see kSettlePerSample); 0: it can't be read here.
+    auto paint = [&](GLuint p, GLenum under_target, GLuint under) {
         glUseProgram(p);
+        bind(11, under_target, under);
+        glUniform1i(u(p, "surface_under"), 11);
+        glUniform1f(u(p, "see_through"), under ? std::clamp(f.see, 0.0f, 1.0f) : 0.0f);
         set_view(p, v, f.world);
         set_map(p, f.map, 3, 8);
         set_depth(p, f.map, noise_, 6);
@@ -305,6 +378,7 @@ void Extras::settle(const Surfaces& s, const SettleFrame& f)
         bind(7, TEXTURE_2D, f.map.lay);
         glUniform1i(u(p, "map_lay"), 7);
         set_wide_tracks(p, f.map, 9);
+        set_water(p, f.map, 10);
         glUniform1i(u(p, "surface_depth"), 0);
         glUniform1i(u(p, "surface_normal"), 1);
         glUniform1i(u(p, "surface_tex"), 2);
@@ -325,20 +399,38 @@ void Extras::settle(const Surfaces& s, const SettleFrame& f)
         glUniform1f(u(p, "sun_share"), sun / std::max(sun + soft, 1e-4f));
         glUniform1f(u(p, "fine_pixel"), 2.0f / (std::max(v.proj_scale[1], 0.01f) * float(s.height)));
         glDrawArrays(TRIANGLES, 0, 3);
+        bind(11, under_target, 0);
     };
 
     if (f.main_view) {
         glActiveTexture(TEXTURE0);
-        size_surface(s.width, s.height);
+        size_surface(s.width, s.height, !onto);
     }
-    const GLuint surface = f.main_view ? surface_ : 0;
     bind(0, target, s.depth);
     bind(1, target, s.normal);
     bind(2, TEXTURE_2D, surface_tex_);
 
+    if (onto) {
+        const SnowClock::Span timed(clock_or_off(clock), SnowClock::settle);
+        onto = settle_onto(s, [&](unsigned p) { paint(p, TEXTURE_2D, s.color); });
+        if (onto) {
+            if (!std::exchange(onto_logged_, true)) log_("snow: the settled snow goes straight onto the game's surfaces");
+            surface_ms_ = GetTickCount64();
+            return;
+        }
+        onto_off_ = true;
+        log_("snow: the settled snow can't go straight onto the game's surfaces here: drawn by way of its own");
+        if (!build_settle(0, false)) return fail(settle_off_, "settled snow off");
+        glActiveTexture(TEXTURE0);
+        size_surface(s.width, s.height, true);
+        bind(0, target, s.depth);
+        bind(1, target, s.normal);
+        bind(2, TEXTURE_2D, surface_tex_);
+    }
+    const bool surface = f.main_view && tilt_tex_ && cover_tex_;
     glEnable(BLEND);
     glBlendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ZERO, ONE);
-    glDisablei(BLEND, 1);                        // the surface is written, not blended
+    glDisablei(BLEND, 1), glDisablei(BLEND, 2);  // the surface is written, not blended
     bool ok = true;
     {
     const SnowClock::Span timed(clock_or_off(clock), SnowClock::settle);
@@ -349,10 +441,9 @@ void Extras::settle(const Surfaces& s, const SettleFrame& f)
         // framebuffer, the game's colour made the game's later passes slower (late frames 6 % against 0.4 % without this).
         ok = target_is(snow_color_, TEXTURE_2D, surface);
         if (ok) {
-            glClearBufferfv(COLOR, 0, empty);
-            glClearBufferfv(COLOR, 1, empty);
+            for (int i = 0; i < 3; ++i) glClearBufferfv(COLOR, i, empty);
             glDisablei(BLEND, 0);
-            paint(settle_single_);
+            paint(settle_single_, TEXTURE_2D, s.color);
             glBindFramebuffer(DRAW_FRAMEBUFFER, s.framebuffer);
             const GLenum only = s.color_attachment;
             glDrawBuffers(1, &only);
@@ -368,16 +459,20 @@ void Extras::settle(const Surfaces& s, const SettleFrame& f)
         }
     } else if (!s.samples) {
         ok = target_is(s.color, TEXTURE_2D, surface);
-        if (ok && surface) glClearBufferfv(COLOR, 1, empty);
-        if (ok) paint(settle_single_);
+        for (int i = 1; i < 3 && ok && surface; ++i) glClearBufferfv(COLOR, i, empty);
+        if (ok) paint(settle_single_, TEXTURE_2D, 0);
     } else {
-        ok = target_is(s.color, TEXTURE_2D_MULTISAMPLE, 0);
-        if (ok) paint(settle_each_);
-        if (ok && surface) {
-            ok = target_is(0, TEXTURE_2D, surface);
-            if (ok) glClearBufferfv(COLOR, 1, empty);
-            if (ok) paint(settle_first_);
+        if (surface) {
+            ok = target_is(snow_color_, TEXTURE_2D, surface);
+            if (ok) {
+                for (int i = 0; i < 3; ++i) glClearBufferfv(COLOR, i, empty);
+                glDisablei(BLEND, 0);
+                paint(settle_first_, TEXTURE_2D_MULTISAMPLE, s.color);
+                glEnablei(BLEND, 0);
+            }
         }
+        ok = ok && target_is(s.color, TEXTURE_2D_MULTISAMPLE, 0);
+        if (ok) paint(settle_each_, TEXTURE_2D, surface ? snow_color_ : 0);
     }
     }
     if (ok && surface && s.framebuffer && s.normal_attachment) {
@@ -392,8 +487,8 @@ void Extras::settle(const Surfaces& s, const SettleFrame& f)
         glUseProgram(tilt_);
         glEnable(BLEND);
         glBlendFuncSeparate(ONE, ONE, ZERO, ONE);
-        bind(0, TEXTURE_2D, surface_);
-        glUniform1i(u(tilt_, "surface"), 0);
+        bind(0, TEXTURE_2D, tilt_tex_);
+        glUniform1i(u(tilt_, "tilt"), 0);
         glDrawArrays(TRIANGLES, 0, 3);
         glDrawBuffers(s.draw_count, s.draw_buffers); // (the game's own, as they were)
         glBindFramebuffer(DRAW_FRAMEBUFFER, fb_);
@@ -401,6 +496,7 @@ void Extras::settle(const Surfaces& s, const SettleFrame& f)
     }
     glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, 0, 0);
     glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT1, TEXTURE_2D, 0, 0);
+    glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0 + 2, TEXTURE_2D, 0, 0);
     if (!ok) fail(settle_off_, "the game's surfaces can't be drawn to: no settled snow");
 }
 
@@ -509,7 +605,7 @@ void Extras::air(const Frame& f, const AirFrame& a, const Look& look)
     const float snowfall = std::clamp(a.snowfall, 0.0f, 1.0f);
     const float veils = 0.16f * std::pow(snowfall, 1.2f) * look.veils * (0.6f + 0.4f * std::min(a.wind_speed / 8.0f, 1.5f));
     const float gale = std::clamp((a.wind_speed - 6.0f) / 10.0f, 0.0f, 1.2f);
-    const bool surface = surface_ && GetTickCount64() - surface_ms_ < 250 && uint32_t(surface_w_) == f.width && uint32_t(surface_h_) == f.height;
+    const bool surface = cover_tex_ && GetTickCount64() - surface_ms_ < 250 && uint32_t(surface_w_) == f.width && uint32_t(surface_h_) == f.height;
     const float drifting = surface ? 0.45f * gale * look.drifting * (0.35f + 0.65f * std::min(snowfall * 2.0f, 1.0f)) : 0.0f;
     const bool glow = look.halos > 0 && f.lamp_count > 0 && snowfall > 0.01f;
     const bool glitter = surface && look.glitter > 0;
@@ -590,7 +686,7 @@ void Extras::air(const Frame& f, const AirFrame& a, const Look& look)
         const GLuint p = air_;
         glUseProgram(p);
         bind(2, TEXTURE_2D, glow ? glow_tex_ : 0);
-        bind(3, TEXTURE_2D, surface ? surface_ : 0);
+        bind(3, TEXTURE_2D, surface ? cover_tex_ : 0);
         bind(1, TEXTURE_2D, noise_);
         set_light(p, f, look);
         set_view(p, f, a.world);

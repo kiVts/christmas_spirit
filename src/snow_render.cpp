@@ -27,6 +27,17 @@ void set_light(GLuint p, const Frame& f, const Look& look)
 }
 } // namespace
 
+void set_distance(unsigned p, const Frame& f)
+{
+    glUniform2f(u(p, "log_depth"), f.far_plane * f.depth_log_c + 1.0f, f.depth_log_c);
+    glUniform1i(u(p, "depth_ray"), f.depth_ray ? 1 : 0);
+    // clip (-1, -1, -1): the corner those shaders take for the camera
+    float from[4];
+    for (int r = 0; r < 4; ++r) from[r] = f.inv_a[12 + r] - f.inv_a[r] - f.inv_a[4 + r] - f.inv_a[8 + r];
+    const float w = std::fabs(from[3]) > 1e-12f ? 1.0f / from[3] : 0.0f;
+    glUniform3f(u(p, "depth_from"), from[0] * w, from[1] * w, from[2] * w);
+}
+
 void set_lamps(unsigned p, const Frame& f)
 {
     const int n = std::clamp(f.lamp_count, 0, kMaxLamps);
@@ -158,7 +169,6 @@ bool Renderer::draw(const Frame& f, const Look& look, const GameTarget* target)
     glBeginQuery(TIME_ELAPSED, queries_[q]);
     ++query_frame_;
 
-    const float log_x = f.far_plane * f.depth_log_c + 1.0f, log_c = f.depth_log_c;
     const float amount = std::clamp(f.amount, 0.0f, 1.0f);
     const float size_scale = std::clamp(look.size, 0.2f, 4.0f);
 
@@ -174,7 +184,7 @@ bool Renderer::draw(const Frame& f, const Look& look, const GameTarget* target)
         glUseProgram(p);
         set_light(p, f, look);
         glUniform1i(u(p, "scene_depth"), 0);
-        glUniform2f(u(p, "log_depth"), log_x, log_c);
+        set_distance(p, f);
         glUniformMatrix4fv(u(p, "inv_a"), 1, 0, f.inv_a);
         glUniform3fv(u(p, "row3"), 1, f.row3);
         glUniform1f(u(p, "haze_k"), haze_k);
@@ -187,6 +197,8 @@ bool Renderer::draw(const Frame& f, const Look& look, const GameTarget* target)
         glDrawArrays(TRIANGLES, 0, 3);
     }
 
+    // A quarter fewer flakes than the shells were made for (they cost the most where much of the picture is
+    // snowy air, as out of a lit hangar's door).
     constexpr double kFlakeShare = 0.75;
     auto count = [&](int s, float scale) {
         return int(std::lround(double(kShellTable[s].flakes) * kFlakeShare * flakes_at(amount) * std::clamp(scale, 0.0f, 4.0f)));
@@ -200,7 +212,7 @@ bool Renderer::draw(const Frame& f, const Look& look, const GameTarget* target)
         glUniform1i(u(p, "scene_depth"), 0);
         glUniform1i(u(p, "weather_depth"), 1);
         glUniform1i(u(p, "use_weather"), f.weather_depth ? 1 : 0);
-        glUniform2f(u(p, "log_depth"), log_x, log_c);
+        set_distance(p, f);
         glUniform4fv(u(p, "c0"), 1, f.c0);
         glUniformMatrix4fv(u(p, "vp3"), 1, 0, f.vp3);
         glUniform4fv(u(p, "w0"), 1, f.w0);
@@ -237,7 +249,7 @@ bool Renderer::draw(const Frame& f, const Look& look, const GameTarget* target)
         glUniform1i(u(p, "scene_depth"), 0);
         glUniform1i(u(p, "weather_depth"), 1);
         glUniform1i(u(p, "use_weather"), f.weather_depth ? 1 : 0);
-        glUniform2f(u(p, "log_depth"), log_x, log_c);
+        set_distance(p, f);
         glUniform4fv(u(p, "c0"), 1, f.c0);
         glUniformMatrix4fv(u(p, "vp3"), 1, 0, f.vp3);
         glUniform4fv(u(p, "w0"), 1, f.w0);

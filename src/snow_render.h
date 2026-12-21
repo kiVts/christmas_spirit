@@ -20,6 +20,7 @@ struct Frame {
     // the target
     uint32_t width = 0, height = 0, color_texture = 0, depth_texture = 0;
     float far_plane = 20100, depth_log_c = 0.01f;
+    bool depth_ray = false;        // the depth is how far away things are, not how far forward (snow_depth_kind.h)
     // camera (camera-relative: clip = c0 + vp3 * rel)
     float c0[4] = {};
     float vp3[16] = {};
@@ -45,6 +46,7 @@ struct Frame {
     int lamp_count = 0;
 };
 void set_lamps(unsigned program, const Frame& frame); // the lamps' uniforms, program current
+void set_distance(unsigned program, const Frame& frame); // how the depth is read (XMAS_DISTANCE), program current
 
 // The player's settings (settings.ini [snow]).
 struct Look {
@@ -67,9 +69,11 @@ struct Look {
     float glitter = 1;      // settled snow glitters
     float tracks = 1;       // tires, feet and dragged things leave tracks
     float depth = 1;        // mounds and tracks look deep
+    float see = 0.14f;     // roads and other dark ground show through the snow this much
     float refill = 60;      // minutes the heaviest snow takes to fill a track; 0: never
     float steps = 1;        // volume of steps in snow
     float cover = 12;       // minutes the heaviest snowfall takes to cover everything
+    float melt = 15;        // minutes all of it takes to melt
 };
 
 // The game's own framebuffer of the picture and how to read the depth while drawing on it (Extras::game_target): drawn on

@@ -17,7 +17,9 @@
 #include "snow_gl.h"
 #include "snow_ground.h"
 #include "snow_light.h"
+#include "snow_melt.h"
 #include "snow_render.h"
+#include "snow_share_link.h"
 #include "snow_state.h"
 #include "snow_steps.h"
 
@@ -82,6 +84,7 @@ template <typename T> T& at(void* base, size_t off) { return *reinterpret_cast<T
 
 // --- settings ------------------------------------------------------------------------------------------------------
 struct Settings {
+    bool onto_game = true; // see Extras
     bool enabled = true;
     Look look;
 };
@@ -120,24 +123,34 @@ void load_settings(bool log)
         return end != v.c_str() && !*end && n >= 0 && n <= 1 ? float(n) : 1.0f;
     }();
     s.look.lamps = num(L"lamp_light", 1, 0, 2);
+    // Off unless set by hand: lamp halos and the streams over the ground cost the most where lamps shine
+    // into snowy air (a hangar door: 86 against 121 frames a second without the halos).
     s.look.halos = num(L"light_halos", 0, 0, 2);
     s.look.drifting = num(L"ground_drift", 0, 0, 2);
     s.look.veils = num(L"snow_veils", 1, 0, 2);
     s.look.glitter = num(L"glitter", 1, 0, 2);
     s.look.tracks = num(L"tracks", 1, 0, 1);
     s.look.depth = num(L"snow_depth", 1, 0, 1);
+    s.look.see = num(L"road_shade", 0.14, 0, 1); // (not in the menu)
+    s.onto_game = swml2::boolean(L"snow", L"onto_game", true); // (nor is this)
     s.look.refill = num(L"track_minutes", 60, 0, 1440);
+    s.look.melt = num(L"melt_minutes", 15, 1, 1440);
+    const bool keep = swml2::boolean(L"snow", L"save_snow", true); // (a dedicated server's)
     s.look.steps = num(L"step_sounds", 1, 0, 2);
     s.look.cover = num(L"cover_minutes", 12, 0.1, 240);
     g_clock.on = swml2::boolean(L"snow", L"timings", false);
     g_marks.on = g_clock.on;
     if (g_marks.csv.empty()) g_marks.csv = std::wstring(log_dir()) + L"\\christmas_spirit_frames.csv";
     if (!log && s.enabled != g_set.enabled) swlog("snow: the mod's snow switched %s in the settings", s.enabled ? "on" : "off");
+    if (!log && s.look.refill != g_set.look.refill) swlog("snow: tracks are snowed in after %.0f min of the heaviest snowfall now (settings)", s.look.refill);
+    if (!log && s.look.melt != g_set.look.melt) swlog("snow: all of the snow melts in %.0f min now (settings)", s.look.melt);
     g_set = s;
+    link::set_track_minutes(s.look.refill), link::set_melt_minutes(s.look.melt), link::set_keep(keep);
     if (log)
         swlog("snow: settled snow %.2f, lamp light %.2f, halos %.2f, ground drift %.2f, veils %.2f, glitter %.2f, "
-              "tracks %.0f, depth %.2f, step sounds %.2f", s.look.settled, s.look.lamps, s.look.halos, s.look.drifting, s.look.veils,
-              s.look.glitter, s.look.tracks, s.look.depth, s.look.steps);
+              "tracks %.0f (snowed in after %.0f min of the heaviest snowfall%s), depth %.2f, step sounds %.2f", s.look.settled, s.look.lamps,
+              s.look.halos, s.look.drifting, s.look.veils, s.look.glitter, s.look.tracks, s.look.refill, s.look.refill > 0 ? "" : ": never",
+              s.look.depth, s.look.steps);
     if (log)
         swlog("snow: %s; amount %.2f, size %.2f, brightness %.2f, fall %.2f, flutter %.2f, sparkle %.2f, streaks %.2f, "
               "distant %.2f, haze %.2f, wind %.2f",
@@ -324,6 +337,9 @@ std::unordered_map<uint64_t, KnownSoles> g_soles; // by vertex buffer and number
 V3 g_ear, g_ear_right{1, 0, 0};        // the camera, for the steps' sound
 std::atomic<float> g_sound_volume{0.3f}; // the game's own sliders
 std::atomic<float> g_lying{0};         // settled snow, for the game's threads
+bool g_shared = false;                 // tracks shared in multiplayer (snow_share_link)
+link::HostSays g_host_says;            // the host's settled snow
+bool g_as_host = true;                 // just came to this world: as much snow lies as with the host
 StepPlayer g_steps([](const char* s) { swlog("%s", s); });
 
 double seconds()
@@ -340,6 +356,7 @@ void step_settled(V3 eye, bool fresh)
     if (g_settled_at <= 0 || fresh) {    // a world just loaded
         g_settled = Settled{};
         g_settled_eye = eye;
+        g_host_says = {}, g_as_host = true;
     }
     const double passed = g_settled_at > 0 && !fresh ? std::clamp(dt, 0.0, 900.0) : 0.0; // (it goes on snowing behind a menu)
     g_settled_at = now;
@@ -350,18 +367,46 @@ void step_settled(V3 eye, bool fresh)
     }
     g_jump_frames = 0;
     const bool snowing = GetTickCount64() - g_build_ms.load(std::memory_order_relaxed) < 1000;
-    g_settled.step(passed, snowing ? g_amount.load(std::memory_order_relaxed) : 0.0, moved > 300 ? 0.0 : moved, g_set.look.cover);
+    g_settled.step(passed, snowing ? g_amount.load(std::memory_order_relaxed) : 0.0, moved > 300 ? 0.0 : moved, g_set.look.cover,
+                   g_host_says.lying >= 0 ? g_host_says.melt_minutes : g_set.look.melt);
+    // In multiplayer, on arriving and while it snows here, as much lies as with whoever has most (someone who was here longer).
+    // Not after when it doesn't snow: each game's snow melts on its own, at the host's pace.
+    if (g_host_says.lying >= 0 && g_settled.here >= Settled::kArriving) {
+        if (snowing || g_as_host) g_settled.at_least(g_host_says.lying);
+        g_as_host = false;
+    }
     g_settled_eye = eye;
 }
 
-// The game's map of roofs is what is bound to draw into.
-bool roof_map_bound()
+// What melted the snow lately, every 10 s while something does.
+void log_melting(V3 eye, const std::vector<MeltSpot>& spots)
+{
+    static double due = 0, nearest = 1e9, farthest = 0;
+    static size_t water = 0, warm = 0;
+    static uint64_t vehicles = 0, sea = 0;
+    for (const MeltSpot& m : spots) {
+        const double d = len(m.at - eye);
+        nearest = std::min(nearest, d), farthest = std::max(farthest, d);
+        ++(m.water > 0 ? water : warm);
+    }
+    const double now = seconds();
+    const auto c = g_melting.counts();
+    if (now < due || (!water && !warm && c.vehicles == vehicles)) return;
+    due = now + 10;
+    if (water || warm)
+        swlog("snow melt: %zu drops landed (%llu of sea water), %llu more on vehicles; hot now: %zu flares, %zu fires, %zu burning places of vehicles, %zu boilers or reactors, %zu heaters; %.0f to %.0f m away",
+              water, static_cast<unsigned long long>(c.sea_hits - sea), static_cast<unsigned long long>(c.vehicles - vehicles), c.hot[Hot::flare], c.hot[Hot::fire], c.hot[Hot::burning], c.hot[Hot::machine], c.hot[Hot::heater], nearest, farthest);
+    else swlog("snow melt: %llu drops of water hit vehicles, none the ground", static_cast<unsigned long long>(c.vehicles - vehicles));
+    vehicles = c.vehicles, sea = c.sea_hits, water = warm = 0, nearest = 1e9, farthest = 0;
+}
+
+// The depth map the game draws into now (0: none).
+GLuint depth_map_bound()
 {
     GLint framebuffer = 0, name = 0;
     glGetIntegerv(DRAW_FRAMEBUFFER_BINDING, &framebuffer);
-    if (framebuffer <= 0 || !g_roof.map()) return false;
-    glGetFramebufferAttachmentParameteriv(DRAW_FRAMEBUFFER, DEPTH_ATTACHMENT, ATTACHMENT_OBJECT_NAME, &name);
-    return GLuint(name) == g_roof.map();
+    if (framebuffer > 0) glGetFramebufferAttachmentParameteriv(DRAW_FRAMEBUFFER, DEPTH_ATTACHMENT, ATTACHMENT_OBJECT_NAME, &name);
+    return GLuint(name);
 }
 
 // The world in view is one without weather though it snows: the workbench, the character screen. No snow there. (The snow
@@ -460,7 +505,7 @@ void log_tracks(V3 eye, double lying)
     const double now = seconds();
     if (frame_at > 0) slowest = std::max(slowest, (now - frame_at) * 1000), ++frames;
     frame_at = now;
-    if (!g_clock.on || failed || now - last < 0.25 || written > (64u << 20)) return;
+    if (!g_clock.on || !g_ground.stepped() || failed || now - last < 0.25 || written > (64u << 20)) return;
     if (!file) {
         const std::wstring path = std::wstring(log_dir()) + L"\\christmas_spirit_tracks.csv";
         file = _wfsopen(path.c_str(), L"w", _SH_DENYWR); // (may be read while the game runs)
@@ -615,16 +660,37 @@ void surfaces_drawn()
     if (!full_size) g_cap.valid = false; // (and its snow: not for the player's next picture)
     if (main_view) listen(eye, vp);
     g_no_weather = no_weather_here(eye);
+    // Tracks shared: every main frame, so the host hears of this game's snow also when none lies.
+    double refill = g_set.look.refill > 0 ? g_amount.load(std::memory_order_relaxed) / (g_set.look.refill * 60.0) : 0;
+    link::Drawing shared;
+    shared.eye = eye;
+    auto share_before = [&](bool weather) {
+        if (!main_view || !g_shared) return;
+        const bool snowing = GetTickCount64() - g_build_ms.load(std::memory_order_relaxed) < 1000;
+        shared.weather = weather, shared.level = g_settled.level, shared.snowfall = snowing ? g_amount.load(std::memory_order_relaxed) : 0.0;
+        link::before(g_ground, shared, refill, g_host_says);
+    };
     if (g_no_weather) {
+        share_before(false);
         g_lying.store(0, std::memory_order_relaxed);
         return;
     }
     const bool fresh = main_view && world_changed();
     if (main_view) step_settled(eye, fresh);
-    if (fresh) g_ground.new_world();
+    if (fresh) g_ground.new_world(), link::world_changed(), g_extras.forget_depth(), g_melting.clear();
+    if (main_view) g_extras.read_depth_kind();
+    f.view.depth_ray = g_extras.depth_ray();
+    share_before(true);
+    // The last of the snow is gone: the tracks too. (Here, before nothing is left to draw; shared: the host says it, for
+    // everyone at once.)
+    if (main_view && g_settled.thawed() && !(g_shared && link::sharing())) {
+        g_ground.melt();
+        swlog("snow: all the snow melted: the tracks went with it");
+    }
     const float level = float(g_settled.lying()) * g_set.look.settled;
     g_lying.store(level, std::memory_order_relaxed);
     Surfaces s;
+    g_extras.onto_game = g_set.onto_game;
     if (level <= 0.004f || !g_extras.surfaces(s)) return;
     g_normals_at = s.normal_at;
 
@@ -646,11 +712,12 @@ void surfaces_drawn()
             logged = true;
             swlog("snow: the game drew nothing from above for 5 s: no settled snow until it does");
         }
-        const double refill = g_set.look.refill > 0 ? g_amount.load(std::memory_order_relaxed) / (g_set.look.refill * 60.0) : 0;
-        if (g_settled.thawed()) g_ground.melt(), g_settled.melted = g_settled.was = 0;
         const SnowClock::Span clock(g_clock, SnowClock::map);
+        g_melting.take(g_ground.poured, dt, GetTickCount64());
+        log_melting(eye, g_ground.poured);
         g_ground.frame(g_draws, g_wide, eye, g_offset, g_extras.noise(), level, dt, refill, feet,
                            g_set.look.tracks > 0);
+        if (g_shared) link::after(g_ground, shared);
         g_wide.clear();
         g_glass.clear();
         g_main_glass.surfaces(true); // its glass comes next
@@ -660,7 +727,7 @@ void surfaces_drawn()
     f.map = g_ground.view(eye);
     f.world[0] = float(wrap(eye.x, 1024)), f.world[1] = float(eye.y), f.world[2] = float(wrap(eye.z, 1024));
     f.settled = level;
-    f.depth = g_set.look.depth;
+    f.depth = g_set.look.depth, f.see = g_set.look.see;
     f.main_view = main_view;
     // Everyone near: no snow on them.
     for (const SkinDraw& d : g_skins) {
@@ -715,8 +782,11 @@ void __fastcall weather_tick_detour(void* w, void* camera)
 void __fastcall depth_pass_detour(void* a, void* b, void* c, void* d, void* e, void* scene, void* g, void* h, int lod, char flag)
 {
     g_recording = Recording::off;
-    const bool wanted = g_roof.map() && g_set.enabled && (g_settled.level > 0 || g_amount.load(std::memory_order_relaxed) > 0);
-    if (wanted && roof_map_bound()) {
+    const bool snow = g_set.enabled && (g_settled.level > 0 || g_amount.load(std::memory_order_relaxed) > 0);
+    const GLuint bound = snow ? depth_map_bound() : 0;
+    if (snow && flag) g_roof.pass(bound); // (the flag: this one is seen from above, the others are shadow maps)
+    const bool wanted = snow && g_roof.map();
+    if (wanted && bound == g_roof.map()) {
         g_marks.mark(FrameMarks::roof);
         g_draws.clear();
         g_skins.clear();
@@ -821,7 +891,7 @@ void __fastcall depth_mesh_detour(void* material, void* mesh, uint64_t first, in
     if (g_recording != Recording::off) {
         if (g_recording == Recording::after && material != g_after_material) {
             g_after_material = material;
-            if (!roof_map_bound()) g_recording = Recording::off;
+            if (!g_roof.map() || depth_map_bound() != g_roof.map()) g_recording = Recording::off;
         }
         if (g_recording != Recording::off && mesh && world && g_draws.size() < kMostDraws) {
             MeshDraw d;
@@ -1204,7 +1274,7 @@ void on_scene(const swml_event* e, void*)
     set_motion(f, g_motion, eye, g_eye_vel, g_wind_smooth, fall);
 
     f.width = s.width, f.height = s.height, f.color_texture = s.color_texture, f.depth_texture = s.depth_texture;
-    f.far_plane = s.far_plane, f.depth_log_c = s.depth_log_c;
+    f.far_plane = s.far_plane, f.depth_log_c = s.depth_log_c, f.depth_ray = g_extras.depth_ray();
     f.weather_depth = cap.has_weather ? cap.weather_tex : 0;
     f.amount = g_amount.load(), f.size = g_size.load();
     f.sea_y = float(camera_height < 1e8 ? camera_height : eye.y);
@@ -1258,7 +1328,7 @@ void draw_settled_only(const swml_render_scene& s)
     if (g_light_offset) g_light.graphics_offset(g_offset); // (no snow draw to take it from)
     if (underwater) return;
     f.width = s.width, f.height = s.height, f.color_texture = s.color_texture, f.depth_texture = s.depth_texture;
-    f.far_plane = s.far_plane, f.depth_log_c = s.depth_log_c;
+    f.far_plane = s.far_plane, f.depth_log_c = s.depth_log_c, f.depth_ray = g_extras.depth_ray();
     f.weather_depth = g_roof.map() && glIsTexture(g_roof.map()) ? g_roof.map() : 0;
     g_lit = f; // (the surfaces' light goes on with the day)
     static double last = 0;
@@ -1314,7 +1384,7 @@ void on_scene_event(const swml_event* e, void* user)
 void reload_task(const swml_event*, void*)
 {
     load_settings(false);
-    read_volume();
+    if (!dedicated_server()) read_volume();
 }
 
 bool setup()
@@ -1326,6 +1396,10 @@ bool setup()
     swml2::task(SWML_LANE_GAME, &reload_task, nullptr, timer, 2000, 2000); // settings changes apply within 2 s
     return true;
 }
+
+// A dedicated server draws nothing: it keeps everyone's tracks and passes them on.
+bool install_server() { return link::start(true); }
+HookRegistrar reg_server{{"snow tracks", /*needs_known_build=*/false, &install_server, HookSide::server}};
 ModSetup reg_setup{&setup};
 
 bool install()
@@ -1384,6 +1458,10 @@ bool install()
         if (marked < 6) swlog("snow: %d of 6 ways the game draws vehicles are known (game update?): some may have snow on them from afar", marked);
     }
     if (surfaces && !ground) swlog("snow: the game's map of roofs changed (game update?): no settled snow, no tracks");
+    if (ground && swml2::boolean(L"snow", L"melt", true)) install_melting(); // (melt: not in the menu; 0: nothing melts it)
+    // (share_tracks: not in the menu; 0 keeps this game's tracks to itself in multiplayer)
+    if (ground && swml2::boolean(L"snow", L"share_tracks", true)) g_shared = link::start(false);
+    else if (ground) swlog("snow tracks: not shared (share_tracks=0 in the settings)");
     const bool steps = ground && game_live(kPlaySoundFn) &&
                        hook_game(kPlaySoundFn, reinterpret_cast<void*>(&play_sound_detour), reinterpret_cast<void**>(&g_orig_play));
     if (ground && !steps) swlog("snow: the game's sounds changed (game update?): no footprints, no steps in snow");

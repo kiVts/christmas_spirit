@@ -14,6 +14,30 @@
 
 namespace xmas {
 
+#define XMAS_DISTANCE R"(
+uniform vec2 log_depth;       // far * C + 1, C (the game's logarithmic depth)
+uniform int depth_ray;
+uniform vec3 depth_from;      // that corner, from the camera
+float depth_value(float depth) { return (pow(log_depth.x, depth) - 1.0) / log_depth.y; }
+// Along a line of sight (unit vector) whose share forward is `forward`: the distance to what is seen there.
+float distance_along(float depth, vec3 dir, float forward) {
+    float d = depth_value(depth);
+    if (depth_ray == 0) return d / max(forward, 0.05);
+    float along = dot(dir, depth_from);
+    return along + sqrt(max(d * d - dot(depth_from, depth_from) + along * along, 0.0));
+}
+)"
+// ... for the flakes, which compare with how far forward they are: that of what is seen at this pixel.
+#define XMAS_FORWARD XMAS_DISTANCE R"(
+uniform vec2 proj_scale, viewport;
+float scene_forward(float depth) {
+    float d = depth_value(depth);
+    if (depth_ray == 0) return d;
+    vec2 side = (gl_FragCoord.xy / viewport * 2.0 - 1.0) / proj_scale;
+    return d / sqrt(1.0 + dot(side, side));
+}
+)"
+
 #define XMAS_COMMON R"(
 const float TAU = 6.28318530718;
 const float PERIOD = 256.0;          // the clock wraps here: angular speeds are whole multiples of TAU / PERIOD
@@ -238,14 +262,13 @@ void main() {
 }
 )";
 
-constexpr const char* kFlakeFragment = R"(#version 330 core
+constexpr const char* kFlakeFragment = "#version 330 core\n" XMAS_FORWARD R"(
 in vec2 uv;
 in vec4 color;
 in float view_z;
 flat in vec4 shape;
 out vec4 out_color;
 uniform sampler2D scene_depth;
-uniform vec2 log_depth;      // far * C + 1, C (the game's logarithmic depth)
 
 // Snowflake shapes, in quad coordinates (radius 1). Six-fold ones fold the point into the +x arm's upper half (q.x along
 // the arm, 0 <= q.y <= q.x * tan 30). Each returns coverage 0..1; aa is the edge width in quad units.
@@ -334,7 +357,7 @@ float clump_shape(float r, vec2 uv, float seed, float aa) {
 }
 
 void main() {
-    float scene_z = (pow(log_depth.x, texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0).r) - 1.0) / log_depth.y;
+    float scene_z = scene_forward(texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0).r);
     float soft = clamp((scene_z - view_z) / max(0.06, view_z * 0.015), 0.0, 1.0);
     if (soft <= 0.0) discard;
 
@@ -367,11 +390,10 @@ void main() {
     gl_Position = vec4(ndc, 0.0, 1.0);
 })";
 
-constexpr const char* kHazeFragment = "#version 330 core\n" XMAS_COMMON R"(
+constexpr const char* kHazeFragment = "#version 330 core\n" XMAS_COMMON XMAS_DISTANCE R"(
 in vec2 ndc;
 out vec4 out_color;
 uniform sampler2D scene_depth;
-uniform vec2 log_depth;
 uniform mat4 inv_a;          // clip -> camera-relative point (homogeneous)
 uniform vec3 row3;           // view depth of a camera-relative point: dot(row3, p)
 uniform float haze_k;        // haze extinction per metre
@@ -380,11 +402,10 @@ uniform float log_depth_far; // the far plane (metres): depth there is the sky
 
 // The veil heavy snow puts over everything past the first few metres.
 void main() {
-    float scene_z = (pow(log_depth.x, texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0).r) - 1.0) / log_depth.y;
     vec4 pn = inv_a * vec4(ndc, -1.0, 1.0);
     vec4 pf = inv_a * vec4(ndc, 1.0, 1.0);
     vec3 dir = normalize(pf.xyz / pf.w - pn.xyz / pn.w);
-    float scene_dist = scene_z / max(dot(row3, dir), 0.05);
+    float scene_dist = distance_along(texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0).r, dir, dot(row3, dir));
     float hz = haze_max * (1.0 - exp2(-1.4427 * haze_k * max(scene_dist - 12.0, 0.0)));
     if (hz <= 0.0005) discard;
     // The haze is in the outdoor air. Outdoors it covers everything past the first few metres. From under a roof (or
@@ -477,15 +498,14 @@ void main() {
 }
 )";
 
-constexpr const char* kFarFragment = R"(#version 330 core
+constexpr const char* kFarFragment = "#version 330 core\n" XMAS_FORWARD R"(
 in vec4 color;
 in float view_z;
 in vec2 sprite;
 out vec4 out_color;
 uniform sampler2D scene_depth;
-uniform vec2 log_depth;
 void main() {
-    float scene_z = (pow(log_depth.x, texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0).r) - 1.0) / log_depth.y;
+    float scene_z = scene_forward(texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0).r);
     if (scene_z < view_z) discard;
     float dp = length(gl_PointCoord - 0.5) * sprite.y;
     float a = color.a * (1.0 - smoothstep(sprite.x - 0.5, sprite.x + 0.5, dp));

@@ -1,5 +1,9 @@
 ﻿# Changelog
 
+## 0.3.0
+
+Shared tracks in multiplayer, melting by heat and water, faster snow, many fixes.
+
 ## 0.2.0
 
 Snow settles and keeps tracks; lamps light it; windblown snow; three simple settings.

@@ -15,6 +15,9 @@
 #pragma once
 #include "snow_clock.h"
 #include "snow_math.h"
+#include "snow_melt.h"
+#include "snow_share.h"
+#include "snow_share_store.h"
 #include "snow_tracks.h"
 
 #include <cstdint>
@@ -104,6 +107,7 @@ struct Footprint {
 // What the passes need to look something up in the map (camera-relative metres in, see kMapLookup).
 struct MapView {
     unsigned ground = 0, movers = 0, tracks = 0, lay = 0, far_ground = 0, wide_tracks = 0; // textures; 0: not there
+    unsigned water = 0;      // water on the ground, laid out as the tracks: depth, melted, wet, warmth
     float wide_eye[2] = {}, wide_torus[2] = {}; // as eye and torus, in the wide tracks
     float far_eye[2] = {};   // the camera's place in the far map, 0..1
     float far_top = 0;       // height above the camera of its depth 0
@@ -143,6 +147,8 @@ public:
     // For the log (the caller resets them): glass meshes offered for the far map, those of the part drawn, far maps made.
     int glass_offered = 0, glass_drawn = 0, far_made = 0;
     SnowClock* clock = nullptr; // the parts of frame() are timed with it
+    // What lands on the snow in the next frame() and melts it (taken by it).
+    std::vector<MeltSpot> poured;
 
     static constexpr int kCells = 2048, kTrackCells = 4096, kSnap = 64;
     static constexpr int kSharpCells = 2048; // the sharp tracks: 3.5 cm, the snow map's own cells (the wide ones: kTrackCells)
@@ -162,6 +168,7 @@ public:
     static int part_of(const MeshDraw& d) { return FarParts::part_of(d.vertices, d.first); }
     bool frame(const std::vector<MeshDraw>& draws, const std::vector<MeshDraw>& wide, V3 eye, V3 offset, unsigned noise, double lying, double dt, double refill, const std::vector<Footprint>& feet,
                bool press);
+    bool stepped() const { return stepped_; } // the last frame() was one for what moves (see kQuickFrame)
     MapView view(V3 eye) const;
     // After the main view's glass, in the same frame (its buffers are gone with the world): the glass of the part frame()
     // drew goes into the far map too; the shadow maps have none. Then the far map made over the last frames takes the old
@@ -185,6 +192,34 @@ public:
     }
     size_t kept_tiles() const { return store_.count() + kept_.size(); }
 
+    // --- tracks shared through the server (snow_share.h: tiles of 256 x 256 sharp cells on a world-fixed grid) ---
+    // With `sharing` on, tiles pressed here are read back (a few times a second at most, never waited for) and handed over by
+    // take_pressed(); cells from elsewhere go into the maps with put_shared() (the higher value of each cell, as the press).
+    bool sharing = false;
+    struct PressedTile {
+        int32_t x = 0, z = 0;
+        std::vector<uint8_t> cells; // share::kBytes: pressed, ridge (at this map's snow count)
+    };
+    void take_pressed(std::vector<PressedTile>& out);
+    // Whether cells of `version` still have to go into the sharp or the wide tracks here (the tile is in reach of one and
+    // what is there is another version, or the map moved over it since).
+    bool wants_shared(int32_t x, int32_t z, uint32_t version) const;
+    void put_shared(int32_t x, int32_t z, const uint8_t* cells, uint32_t version);
+    // This game's own cells (read back from its map) made the tile's version `after` from `before`: where a map held `before`
+    // (or nothing, for 0), it holds `after` now; where it held another version, that one still has to go in.
+    void shared_is(int32_t x, int32_t z, uint32_t before, uint32_t after);
+    // Snow that fell (steps of 1/255) taken off the tracks as the refill does; in multiplayer the host's count drives it.
+    void fill_by(uint64_t steps) { fill_due_ += double(steps); }
+    uint64_t filled() const { return filled_; }
+    // Sharp tiles within `radius` metres of `eye` (world), nearest first.
+    static void tiles_near(V3 eye, double radius, std::vector<std::pair<int32_t, int32_t>>& out);
+    void centre(long long& x, long long& z) const { x = cx_, z = cz_; } // of the sharp map, in its cells
+    // Changes whenever a shared tile may have to go in again (a map moved, or forgot what it had): unchanged, and nothing
+    // new came in, nothing new is wanted.
+    uint64_t share_epoch() const { return share_epoch_; }
+    unsigned own_tracks() const { return own_; }                       // (for the checks)
+    size_t shared_counts(size_t& reads, size_t& dirty) const { reads = reads_.size(), dirty = dirty_.size(); return sharp_put_.size() + wide_put_.size(); }
+
     // Any thread: whether there is snow under someone's feet at this place (world; heights from the last second or so).
     bool open_ground(V3 at) const;
     bool height(V3 at, double& y) const; // of the ground there; false: not known
@@ -193,10 +228,22 @@ public:
     float land() const { return land_; } // share of the map with anything in it
 
 private:
+    static constexpr double kQuickFrame = 1.0 / 70; // seconds: shorter frames take turns, see frame()
+    bool step(const std::vector<MeshDraw>& draws, const std::vector<MeshDraw>& wide, V3 eye, V3 offset, unsigned noise, double lying, double dt, double refill, bool press);
+    bool between(const std::vector<MeshDraw>& draws, const std::vector<MeshDraw>& wide, V3 eye, V3 offset, unsigned noise, double lying, double dt, double refill, bool press);
+    bool tracks(V3 eye, unsigned noise, double lying, double refill, bool press);
+    static double corner_of(long long centre) { return double(centre) * kCell - kSize * 0.5; } // of the map, world metres
+    bool standing(const std::vector<MeshDraw>& draws, V3 eye, V3 offset, unsigned noise);
+    bool far_away(const std::vector<MeshDraw>& draws, const std::vector<MeshDraw>& wide, V3 eye, V3 offset, bool ok);
+    bool draw_movers(const std::vector<MeshDraw>& draws, V3 offset, bool sweep);
+    bool out_of_map(V3 eye) const;
+    void drawing_state();
     bool init();
     void draw_meshes(const std::vector<MeshDraw>& draws, bool movers, V3 offset, long long cx, long long cz, double top, double range,
                      double half_size, bool sweep = false);
     bool target(unsigned color, unsigned depth);
+    // With tracks shared, after target(tracks_, 0): draws go into own_ too (only: own_only), until the next target().
+    void with_own(bool own_only);
     bool redraw(const std::vector<MeshDraw>& draws, V3 eye, V3 offset); // the next ground map
     bool bake(unsigned noise, int from, int rows);                      // ... and how the snow lies on it
     void read_back();
@@ -207,10 +254,42 @@ private:
     void collect_tiles(bool wait);
     void fail(const char* why);
     void far_complete(); // the far map just made takes the old one's place
+    // Shared tracks: which tiles were pressed (lo/hi: metres from the sharp map's corner), reading them back, and forgetting what
+    // was put where the maps moved on (sharp: the map's centre was old_cx/old_cz; wide: one of its tiles changed).
+    void mark_pressed(const double (&lo)[2], const double (&hi)[2]);
+    // Tiles pressed here go out (as many as pace allows, those whole in the map first); leaving: the map moves from (wx, wz) on
+    // this frame: every tile pressed there that won't stay whole in it goes now, before its cells are emptied.
+    void read_pressed(long long wx, long long wz, bool leaving);
+    void forget_sharp(long long old_cx, long long old_cz, bool all);
+    void forget_wide(long long x, long long z);
+    void forget_shared();
+    // Water and warmth: what was poured spreads, runs downhill, melts snow into the tracks as it goes, and dries.
+    bool pour(double dt, double lying, double snowed, unsigned noise, const float (&torus)[2], double (&lo)[2], double (&hi)[2]);
+    void pour_far(const std::vector<MeltSpot>& beyond, const float (&wide_torus)[2]);
+    void water_moved(double dx, double dz, bool whole, const float (&torus)[2]);
+    bool clear_water();
+    void mark_slots(double x0, double z0, double x1, double z1);
 
     Log log_;
     bool init_ = false, off_ = false, valid_ = false, have_movers_ = false, logged_ = false, far_valid_ = false;
     float land_ = 1;
+    bool turns_ = false, stepped_ = false; // steps and the frames between take turns; the last frame was a step
+    double held_dt_ = 0, tracks_dt_ = 0;   // seconds since the last step, and since the last tracks()
+    double fastest_ = 0;                   // metres a second of what is fastest
+    std::vector<Footprint> held_feet_;     // for the next tracks()
+    std::vector<MeltSpot> held_poured_;
+    struct ToPress {                       // what a step leaves for tracks()
+        bool due = false, shifted = false, scrapers = false;
+        long long old_x = 0, old_z = 0;    // the map's centre before it
+        double lo[2] = {1e9, 1e9}, hi[2] = {-1e9, -1e9}; // around what moves, metres from the map's corner
+        uint64_t key = 1469598103934665603ull;           // of what moves, see press_key_
+        void include(double x, double z, double r)
+        {
+            const double at[2] = {x, z};
+            if (at[0] < -r || at[1] < -r || at[0] > kSize + r || at[1] > kSize + r) return;
+            for (int k = 0; k < 2; ++k) lo[k] = std::min(lo[k], at[k] - r), hi[k] = std::max(hi[k], at[k] + r);
+        }
+    } to_press_;
     bool known_ground_ = false; // where the camera has been without a jump
     double ground_y_ = 0;
     V3 last_eye_;
@@ -273,7 +352,37 @@ private:
     void* tracks_fence_ = nullptr;
     long long tracks_cx_ = 0, tracks_cz_ = 0, coarse_tracks_cx_ = 0, coarse_tracks_cz_ = 0;
     double tracks_age_ = 0;
+    static constexpr int kWaterCells = 1024;      // over the sharp map: 7 cm
+    static constexpr double kWaterStays = 85;     // seconds after the last drop until it is all dry
+    unsigned water_[2] = {}, pour_ = 0, run_ = 0, melted_ = 0, far_melt_ = 0;
+    int water_now_ = 0;
+    double water_left_ = 0, water_lo_[2] = {}, water_hi_[2] = {}; // the part with water in it, world metres
+    double water_told_ = 0, water_dry_ = 0;
+    std::vector<MeltSpot> far_heat_;
+    double far_heat_due_ = 0;
     bool tracks_changed_ = true;
+    struct SharedRead {
+        int32_t x, z;
+        int ox, oz, w, h; // the part read, in the tile's cells
+        unsigned buffer;
+        void* fence;
+    };
+    std::vector<SharedRead> reads_;                       // on their way from the graphics card
+    std::unordered_map<uint64_t, double> dirty_;          // tiles pressed since they were last read back
+    std::unordered_map<uint64_t, double> read_at_;        // when a tile may be read back again (seconds)
+    struct LastRead {
+        std::vector<uint8_t> cells;
+        double at;
+    };
+    std::unordered_map<uint64_t, LastRead> last_read_;    // what the last read of a tile found (the same again: not handed on)
+    std::vector<unsigned> free_reads_;                    // buffers for reads, kept for the next ones
+    std::unordered_map<uint64_t, uint32_t> sharp_put_, wide_put_; // the version of the shared cells each map holds
+    static constexpr int kShareWide = 80; // wide cells a shared tile spans (8.96 m / 11.2 cm)
+    unsigned share_put_ = 0, share_tile_ = 0, share_wide_ = 0; // its program; a tile's cells; a tile's wide cells
+    unsigned own_ = 0;  // the sharp tracks pressed here, as tracks_ (filled in as it, emptied where the map moves on): what is sent
+    bool own_attached_ = false; // own_ is fb_'s second colour attachment now (target() takes it off)
+    double share_clock_ = 0;
+    uint64_t share_epoch_ = 0;
     // What the tracks were last pressed from. The press only ever deepens (a maximum), so pressing again from the same
     // movers, ground and depth of snow changes nothing: then it is left out.
     uint64_t press_key_ = 0;
@@ -336,6 +445,7 @@ float depth_in_the_open(vec2 m) {
 )"
 
 void set_map(unsigned program, const MapView& view, int first_unit, int far_unit); // three texture units and one; program current
+void set_water(unsigned program, const MapView& view, int unit);
 void set_wide_tracks(unsigned program, const MapView& view, int unit);
 void set_depth(unsigned program, const MapView& view, unsigned noise, int noise_unit);
 
