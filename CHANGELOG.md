@@ -1,5 +1,9 @@
 ﻿# Changelog
 
+## 0.3.1
+
+Tracks stay twice as long by default: 120 minutes of heavy snowfall, not 60.
+
 ## 0.3.0
 
 Shared tracks in multiplayer, melting by heat and water, faster snow, many fixes.

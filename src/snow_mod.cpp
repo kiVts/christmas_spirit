@@ -133,7 +133,7 @@ void load_settings(bool log)
     s.look.depth = num(L"snow_depth", 1, 0, 1);
     s.look.see = num(L"road_shade", 0.14, 0, 1); // (not in the menu)
     s.onto_game = swml2::boolean(L"snow", L"onto_game", true); // (nor is this)
-    s.look.refill = num(L"track_minutes", 60, 0, 1440);
+    s.look.refill = track_minutes(num(L"track_minutes", kTrackMinutes, 0, 1440), dedicated_server());
     s.look.melt = num(L"melt_minutes", 15, 1, 1440);
     const bool keep = swml2::boolean(L"snow", L"save_snow", true); // (a dedicated server's)
     s.look.steps = num(L"step_sounds", 1, 0, 2);

@@ -17,6 +17,11 @@
 
 namespace xmas {
 
+// The track_minutes setting. A server's config file was written with the default of its time in it: 60 there is what
+// used to be the default and counts as today's. A player's settings hold only what the player changed: 60 is 60.
+constexpr float kTrackMinutes = 120, kTrackMinutesBefore = 60;
+inline float track_minutes(float set, bool server) { return server && set == kTrackMinutesBefore ? kTrackMinutes : set; }
+
 // How much snow lies. It is there when the player comes to a place where it snows; when it starts to snow around them the
 // ground whitens over some minutes, and it melts over some minutes after. How hard it snows doesn't change it: once the
 // ground is white it stays as it is.

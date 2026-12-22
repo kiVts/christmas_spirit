@@ -70,7 +70,7 @@ struct Look {
     float tracks = 1;       // tires, feet and dragged things leave tracks
     float depth = 1;        // mounds and tracks look deep
     float see = 0.14f;     // roads and other dark ground show through the snow this much
-    float refill = 60;      // minutes the heaviest snow takes to fill a track; 0: never
+    float refill = 120;     // minutes the heaviest snow takes to fill a track; 0: never
     float steps = 1;        // volume of steps in snow
     float cover = 12;       // minutes the heaviest snowfall takes to cover everything
     float melt = 15;        // minutes all of it takes to melt

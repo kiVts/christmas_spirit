@@ -4,7 +4,7 @@
     {"id": "enabled", "section": "snow", "type": "bool", "default": true, "description": "This mod's snow. Off: the game's own snow. Changes apply within two seconds, also while playing."},
     {"id": "amount", "section": "snow", "type": "number", "default": 1.0, "min": 0, "max": 3, "description": "How much snow falls: 1 = normal, 0.5 = half (for a slower PC), up to 3 for a blizzard."},
     {"id": "settled_snow", "section": "snow", "type": "bool", "default": true, "description": "Snow lying on the ground, roofs and trees, with tracks in it. Off is a little faster."},
-    {"id": "track_minutes", "section": "snow", "type": "int", "default": 60, "min": 0, "max": 1440, "description": "Minutes until plowed snow, ruts and footprints are snowed in again in the heaviest snowfall. Lighter snow takes longer; while it doesn't snow they stay. 0: they never fill in. In multiplayer the host's value counts for everyone (on a dedicated server: its config file)."},
+    {"id": "track_minutes", "section": "snow", "type": "int", "default": 120, "min": 0, "max": 1440, "description": "Minutes until plowed snow, ruts and footprints are snowed in again in the heaviest snowfall. Lighter snow takes longer; while it doesn't snow they stay. 0: they never fill in. In multiplayer the host's value counts for everyone (on a dedicated server: its config file)."},
     {"id": "melt_minutes", "section": "snow", "type": "int", "default": 15, "min": 1, "max": 1440, "description": "Minutes deep snow takes to melt away once it stops snowing; the tracks go with it. In multiplayer the host's value counts for everyone (on a dedicated server: its config file)."}
   ]
 }

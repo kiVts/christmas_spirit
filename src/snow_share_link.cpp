@@ -53,7 +53,7 @@ uint64_t g_client_host = 0;
 HostSnow g_weather;
 uint64_t g_weather_ms = 0;
 std::atomic<uint32_t> g_in_flight{0};
-std::atomic<double> g_track_minutes{60}, g_melt_minutes{15};
+std::atomic<double> g_track_minutes{120}, g_melt_minutes{15};
 std::atomic<bool> g_keep{true}; // a server keeps its snow for the next start (save_snow)
 uint64_t g_last_result_ms = 0;
 bool g_world_changed = false;
