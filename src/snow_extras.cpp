@@ -28,7 +28,7 @@ void bind(int unit, GLenum target, GLuint texture)
 
 void set_view(GLuint p, const Frame& f, const float* world)
 {
-    glUniformMatrix4fv(u(p, "inv_a"), 1, 0, f.inv_a);
+    glUniform3fv(u(p, "rays"), 3, f.rays);
     glUniform3fv(u(p, "row3"), 1, f.row3);
     set_distance(p, f);
     glUniform3fv(u(p, "world"), 1, world);
@@ -155,6 +155,19 @@ std::vector<T> four_noises(int n, const int (&cells)[4], const int (&octaves)[4]
 constexpr int kSurfaceTexture = 1024;
 } // namespace
 
+std::vector<float> lump_noise()
+{
+    const std::vector<uint8_t> px = four_noises<uint8_t>(256, {8, 8, 32, 64}, {4, 4, 3, 2}, 1);
+    std::vector<float> out(64 * 64);
+    for (int j = 0; j < 64; ++j)
+        for (int i = 0; i < 64; ++i) {
+            int sum = 0;
+            for (int k = 0; k < 16; ++k) sum += px[(size_t(j * 4 + (k >> 2)) * 256 + size_t(i * 4 + (k & 3))) * 4 + 2];
+            out[size_t(j) * 64 + size_t(i)] = float(sum) / (16 * 255.0f);
+        }
+    return out;
+}
+
 Extras::Extras(Log log) : log_(log)
 {
     surface_px_ = std::async(std::launch::async, [] { return four_noises<uint16_t>(kSurfaceTexture, {8, 64, 16, 128}, {4, 3, 4, 3}, 1001); });
@@ -168,8 +181,8 @@ bool Extras::init()
     glGetIntegerv(TEXTURE_BINDING_2D, &bound);
     tilt_ = Renderer::link(kFullVertex, kTiltFragment, "snow relief", log_);
     glow_ = Renderer::link(kFullVertex, kGlowFragment, "lamp glow", log_);
-    air_ = Renderer::link(kFullVertex, kAirFragment, "snowy air", log_);
-    veil_ = Renderer::link(kFullVertex, kVeilFragment, "snow veils", log_);
+    air_ = Renderer::link(kSkyVertex, (std::string(kAirPlain) + kAirFragment).c_str(), "snowy air", log_);
+    veil_ = Renderer::link(kRayVertex, kVeilFragment, "snow veils", log_);
     blend_on_ = Renderer::link(kFullVertex, kBlendOnFragment, "settled snow over the surfaces", log_);
     glGenVertexArrays(1, &vao_);
     glGenFramebuffers(1, &fb_);
@@ -186,7 +199,7 @@ bool Extras::init()
 bool Extras::build_settle(int samples, bool onto)
 {
     auto make = [&](unsigned& p, const char* head) {
-        if (!p) p = Renderer::link(kFullVertex, (std::string(head) + kSettleFragment).c_str(), "settled snow", log_);
+        if (!p) p = Renderer::link(kRayVertex, (std::string(head) + kSettleFragment).c_str(), "settled snow", log_);
         return p != 0;
     };
     if (samples) return make(settle_first_, kSettleSample0) && make(settle_each_, kSettlePerSample);
@@ -198,8 +211,9 @@ void Extras::size_surface(int w, int h, bool own)
     if (w != surface_w_ || h != surface_h_)
         for (GLuint* t : {&cover_tex_, &tilt_tex_, &snow_color_})
             if (*t) glDeleteTextures(1, t), *t = 0;
-    // As small as they do: what they cost is mostly writing and reading them.
-    if (!cover_tex_) cover_tex_ = texture(RG8, w, h, RG, UNSIGNED_BYTE, nullptr, NEAREST, CLAMP_TO_EDGE);
+    // As small as they do: what they cost is mostly writing and reading them. (Four channels for the cover's two: cleared every
+    // frame, and graphics cards clear this format at once, RG8 pixel by pixel.)
+    if (!cover_tex_) cover_tex_ = texture(RGBA8, w, h, RGBA, UNSIGNED_BYTE, nullptr, NEAREST, CLAMP_TO_EDGE);
     if (own && !tilt_tex_) tilt_tex_ = texture(RGB10_A2, w, h, RGBA, UNSIGNED_BYTE, nullptr, NEAREST, CLAMP_TO_EDGE);
     if (own && !snow_color_) snow_color_ = texture(RGBA8, w, h, RGBA, UNSIGNED_BYTE, nullptr, NEAREST, CLAMP_TO_EDGE); // (as fine as the game's own colours)
     surface_w_ = w, surface_h_ = h;
@@ -370,6 +384,7 @@ void Extras::settle(const Surfaces& s, const SettleFrame& f)
         glUseProgram(p);
         bind(11, under_target, under);
         glUniform1i(u(p, "surface_under"), 11);
+        glUniform1f(u(p, "thin"), std::clamp(f.thin, 0.0f, 0.9f));
         glUniform1f(u(p, "see_through"), under ? std::clamp(f.see, 0.0f, 1.0f) : 0.0f);
         set_view(p, v, f.world);
         set_map(p, f.map, 3, 8);
@@ -379,6 +394,7 @@ void Extras::settle(const Surfaces& s, const SettleFrame& f)
         glUniform1i(u(p, "map_lay"), 7);
         set_wide_tracks(p, f.map, 9);
         set_water(p, f.map, 10);
+        set_distant_tracks(p, f.map, 12);
         glUniform1i(u(p, "surface_depth"), 0);
         glUniform1i(u(p, "surface_normal"), 1);
         glUniform1i(u(p, "surface_tex"), 2);
@@ -531,24 +547,25 @@ void Extras::find_game_target(unsigned color, unsigned depth)
         }
     }
     glBindFramebuffer(DRAW_FRAMEBUFFER, GLuint(was));
-    if (!game_fb_ && depth_fb && glCopyImageSubData) // (its depth is read from a copy then)
+    if (!game_fb_ && depth_fb && (glCopyImageSubData || glTextureBarrier)) // (its depth is read from a copy then, or in place)
         game_fb_ = depth_fb, game_attachment_ = depth_attachment, game_has_depth_ = true;
     if (!game_logged_) {
         game_logged_ = true;
         char text[200];
         if (game_fb_) snprintf(text, sizeof text, "snow: the air is drawn on the game's framebuffer %u (the picture at colour %u%s)", game_fb_,
-                               game_attachment_ - COLOR_ATTACHMENT0, game_has_depth_ ? ", its depth read from a copy" : "");
+                               game_attachment_ - COLOR_ATTACHMENT0, game_has_depth_ ? onto_game && !onto_off_ && glTextureBarrier ? ", its depth read in place" : ", its depth read from a copy" : "");
         else snprintf(text, sizeof text, "snow: no framebuffer of the game has the picture without its depth (%d with it): the air on the mod's own", with_depth);
         log_(text);
     }
 }
 
 // The depth, copied into a texture of its own kind (and size): the air reads it while the game's framebuffer, which has the
-// depth attached, is drawn to.
-bool Extras::copy_depth(unsigned depth)
+// depth attached, is drawn to. Made anew when the picture has another size: a window that was resized gets new textures, often
+// under the old names, and a copy of the old size left the rest of the picture without snow.
+bool Extras::copy_depth(unsigned depth, uint32_t width, uint32_t height)
 {
     if (!glCopyImageSubData || !depth) return false;
-    if (depth_copy_of_ != depth) {
+    if (depth_copy_of_ != depth || depth_copy_for_[0] != width || depth_copy_for_[1] != height) {
         GLint bound = 0, format = 0, w = 0, h = 0;
         glActiveTexture(TEXTURE0 + 9);
         glGetIntegerv(TEXTURE_BINDING_2D, &bound);
@@ -564,7 +581,7 @@ bool Extras::copy_depth(unsigned depth)
         depth_copy_ = w > 0 && h > 0 ? texture(format, w, h, pixels, type, nullptr, NEAREST, CLAMP_TO_EDGE) : 0;
         glBindTexture(TEXTURE_2D, GLuint(bound));
         glActiveTexture(TEXTURE0);
-        depth_copy_of_ = depth, depth_copy_w_ = w, depth_copy_h_ = h;
+        depth_copy_of_ = depth, depth_copy_for_[0] = width, depth_copy_for_[1] = height, depth_copy_w_ = w, depth_copy_h_ = h;
     }
     if (!depth_copy_) return false;
     glCopyImageSubData(depth, TEXTURE_2D, 0, 0, 0, 0, depth_copy_, TEXTURE_2D, 0, 0, 0, 0, depth_copy_w_, depth_copy_h_, 1);
@@ -584,8 +601,12 @@ bool Extras::game_target(const Frame& f, GameTarget& out)
     glGetFramebufferAttachmentParameteriv(DRAW_FRAMEBUFFER, game_attachment_, ATTACHMENT_OBJECT_NAME, &name);
     bool ok = GLenum(type) == TEXTURE && GLuint(name) == f.color_texture;
     if (!ok) game_for_ = 0; // (changed: looked for again next frame)
-    if (ok && game_has_depth_ && copied_frame_ != frame) {
-        ok = copy_depth(f.depth_texture);
+    // Nothing writes the depth while the air and the flakes are drawn (no depth test, no depth mask): with texture barriers it
+    // may be read where it is, as settle_onto() reads the surfaces. Else from a copy.
+    const bool in_place = game_has_depth_ && onto_game && !onto_off_ && glTextureBarrier;
+    if (ok && in_place) glTextureBarrier();
+    else if (ok && game_has_depth_ && copied_frame_ != frame) {
+        ok = copy_depth(f.depth_texture, f.width, f.height);
         if (ok) copied_frame_ = frame;
     }
     if (ok) {
@@ -593,15 +614,15 @@ bool Extras::game_target(const Frame& f, GameTarget& out)
         glGetIntegerv(MAX_DRAW_BUFFERS, &most);
         out.draw_count = std::clamp(int(most), 1, 8);
         for (int i = 0; i < out.draw_count; ++i) glGetIntegerv(DRAW_BUFFER0 + i, &out.buffers[i]);
-        out.framebuffer = game_fb_, out.attachment = game_attachment_, out.depth = game_has_depth_ ? depth_copy_ : f.depth_texture;
+        out.framebuffer = game_fb_, out.attachment = game_attachment_, out.depth = game_has_depth_ && !in_place ? depth_copy_ : f.depth_texture;
     }
     glBindFramebuffer(DRAW_FRAMEBUFFER, GLuint(was));
     return ok;
 }
 
-void Extras::air(const Frame& f, const AirFrame& a, const Look& look)
+bool Extras::air(const Frame& f, const AirFrame& a, const Look& look)
 {
-    if (air_off_ || !f.color_texture || !f.depth_texture || f.width < 16 || f.height < 16 || !init()) return;
+    if (air_off_ || !f.color_texture || !f.depth_texture || f.width < 16 || f.height < 16 || !init()) return false;
     const float snowfall = std::clamp(a.snowfall, 0.0f, 1.0f);
     const float veils = 0.16f * std::pow(snowfall, 1.2f) * look.veils * (0.6f + 0.4f * std::min(a.wind_speed / 8.0f, 1.5f));
     const float gale = std::clamp((a.wind_speed - 6.0f) / 10.0f, 0.0f, 1.2f);
@@ -609,8 +630,11 @@ void Extras::air(const Frame& f, const AirFrame& a, const Look& look)
     const float drifting = surface ? 0.45f * gale * look.drifting * (0.35f + 0.65f * std::min(snowfall * 2.0f, 1.0f)) : 0.0f;
     const bool glow = look.halos > 0 && f.lamp_count > 0 && snowfall > 0.01f;
     const bool glitter = surface && look.glitter > 0;
-    if (veils <= 0 && drifting <= 0 && !glow && !glitter) return;
+    if (veils <= 0 && drifting <= 0 && !glow && !glitter) return false;
 
+    const bool all = glow || drifting > 0;
+    if (all && !air_all_) air_all_ = Renderer::link(kSkyVertex, (std::string(kAirAll) + kAirFragment).c_str(), "snowy air with halos", log_);
+    if (all && !air_all_) return fail(air_off_, "the effects in the air couldn't start: off"), false;
     glBindVertexArray(vao_);
     glBindFramebuffer(DRAW_FRAMEBUFFER, fb_);
     const GLenum buffers[1] = {COLOR_ATTACHMENT0};
@@ -652,7 +676,7 @@ void Extras::air(const Frame& f, const AirFrame& a, const Look& look)
     }
     if (ok && veils > 0) {
         glActiveTexture(TEXTURE0 + 8);
-        size_veil(int(f.width + 3) / 4, int(f.height + 3) / 4);
+        size_veil(int(f.width + 7) / 8, int(f.height + 7) / 8);
         bind(8, TEXTURE_2D, 0); // (not bound while it is the target)
         ok = target(veil_tex_);
         if (ok) {
@@ -682,8 +706,9 @@ void Extras::air(const Frame& f, const AirFrame& a, const Look& look)
         glDrawBuffers(1, &only);
     }
     ok = ok && (on_game || target(f.color_texture));
+    bool haze = false;
     if (ok) {
-        const GLuint p = air_;
+        const GLuint p = all ? air_all_ : air_;
         glUseProgram(p);
         bind(2, TEXTURE_2D, glow ? glow_tex_ : 0);
         bind(3, TEXTURE_2D, surface ? cover_tex_ : 0);
@@ -691,7 +716,9 @@ void Extras::air(const Frame& f, const AirFrame& a, const Look& look)
         set_light(p, f, look);
         set_view(p, f, a.world);
         set_map(p, a.map, 4, 7);
-        glUniform1i(u(p, "weather_depth"), 1); // (not read here)
+        haze = set_haze(p, f, look);
+        bind(6, TEXTURE_2D, f.weather_depth); // (the tracks' unit: they aren't read here, and SWML puts only the first eight back)
+        glUniform1i(u(p, "weather_depth"), 6);
         set_lamps(p, f);
         glUniform1i(u(p, "scene_depth"), 0);
         glUniform1i(u(p, "glow"), 2);
@@ -726,6 +753,7 @@ void Extras::air(const Frame& f, const AirFrame& a, const Look& look)
     glBindVertexArray(0);
     glUseProgram(0);
     if (!ok) fail(air_off_, "the effects in the air can't be drawn: off");
+    return haze;
 }
 
 } // namespace xmas

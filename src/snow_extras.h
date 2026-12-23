@@ -17,10 +17,10 @@
 
 namespace xmas {
 
-// The track_minutes setting. A server's config file was written with the default of its time in it: 60 there is what
-// used to be the default and counts as today's. A player's settings hold only what the player changed: 60 is 60.
-constexpr float kTrackMinutes = 120, kTrackMinutesBefore = 60;
-inline float track_minutes(float set, bool server) { return server && set == kTrackMinutesBefore ? kTrackMinutes : set; }
+// The track_minutes setting. A server's config file was written with the default of its time in it: 60 and 120 there are what
+// used to be the default and count as today's. A player's settings hold only what the player changed: 60 is 60.
+constexpr float kTrackMinutes = 150, kTrackMinutesBefore[2] = {60, 120};
+inline float track_minutes(float set, bool server) { return server && (set == kTrackMinutesBefore[0] || set == kTrackMinutesBefore[1]) ? kTrackMinutes : set; }
 
 // How much snow lies. It is there when the player comes to a place where it snows; when it starts to snow around them the
 // ground whitens over some minutes, and it melts over some minutes after. How hard it snows doesn't change it: once the
@@ -107,7 +107,8 @@ struct SettleFrame {
     float world[3] = {};                        // camera: x, z wrapped at 1024 m; y height above the sea
     float settled = 0;
     float depth = 1;                            // strength of mounds and tracks
-    float see = 0.14f;                          // dark ground shows through this much (main view)
+    float see = 0.33f;                          // dark ground shows through this much (main view)
+    float thin = 0.19f;         // how much of any ground shows through the snow, 0..0.9
     bool main_view = false;                     // keep the cover for air()
     // People: places all over each body, relative to the camera, and a ball around them all. Nothing settles within kSkinReach.
     static constexpr size_t kPeople = 12;
@@ -129,6 +130,9 @@ struct AirFrame {
     MapView map;
 };
 
+// The third channel of Extras::noise() at a quarter of its size, 64 x 64, 0..1: what the lumps of pushed snow are made of.
+std::vector<float> lump_noise();
+
 class Extras {
 public:
     using Log = void (*)(const char*);
@@ -147,8 +151,9 @@ public:
     bool depth_ray() const { return depth_ray_; }
     // The caller keeps a SavedState around it.
     void settle(const Surfaces& s, const SettleFrame& f);
-    // Leaves GL state as Renderer::draw does (the scene event's contract).
-    void air(const Frame& f, const AirFrame& a, const Look& look);
+    // Leaves GL state as Renderer::draw does (the scene event's contract). True: the haze is drawn with it (the renderer then
+    // draws without: one pass over the whole picture instead of two).
+    bool air(const Frame& f, const AirFrame& a, const Look& look);
     // The game's framebuffer of the picture for the flakes (and the air): true with everything to draw on it. The depth copy
     // is made once a frame (`frame`, counted by the caller).
     bool game_target(const Frame& f, GameTarget& out);
@@ -167,15 +172,16 @@ private:
     bool init_ = false, broken_ = false, settle_off_ = false, onto_off_ = false, onto_logged_ = false, air_off_ = false, logged_surfaces_ = false;
     unsigned vao_ = 0, fb_ = 0, noise_ = 0, surface_tex_ = 0;
     std::future<std::vector<uint16_t>> surface_px_; // worked out in the background from the start
-    unsigned settle_onto_ = 0, settle_single_ = 0, settle_first_ = 0, settle_each_ = 0, tilt_ = 0, glow_ = 0, air_ = 0, veil_ = 0;
+    unsigned settle_onto_ = 0, settle_single_ = 0, settle_first_ = 0, settle_each_ = 0, tilt_ = 0, glow_ = 0, air_ = 0, air_all_ = 0, veil_ = 0;
     unsigned tilt_tex_ = 0, cover_tex_ = 0, glow_tex_ = 0, veil_tex_ = 0, snow_color_ = 0, blend_on_ = 0;
     // The game's own framebuffer with the picture as a colour attachment (and not its depth): the air is drawn on it.
     unsigned game_fb_ = 0, game_attachment_ = 0, game_for_ = 0;
     bool game_logged_ = false, game_has_depth_ = false;
     // A copy of the depth when the game's framebuffer has it (the air reads it): made as that texture is.
     unsigned depth_copy_ = 0, depth_copy_of_ = 0;
+    uint32_t depth_copy_for_[2] = {}; // the picture's size it was made for
     int depth_copy_w_ = 0, depth_copy_h_ = 0;
-    bool copy_depth(unsigned depth);
+    bool copy_depth(unsigned depth, uint32_t width, uint32_t height);
     uint64_t copied_frame_ = ~0ull;
     void find_game_target(unsigned color, unsigned depth);
     int veil_w_ = 0, veil_h_ = 0;

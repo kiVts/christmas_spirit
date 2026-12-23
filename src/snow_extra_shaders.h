@@ -2,7 +2,7 @@
 //
 // Settled snow (kSettleFragment, kTiltFragment) is painted into the game's surface colours and normals before the game
 // lights them, so it gets the game's own sun, shadows, headlights and ambient occlusion. Everything about it is fixed to the
-// world. The air pass (kGlowFragment at a quarter of the size, kAirFragment at full size) runs on the lit image, under the
+// world. The air pass (kGlowFragment at a quarter of the size, kVeilFragment at an eighth, kAirFragment at full size) runs on the lit image, under the
 // flakes.
 #pragma once
 #include "snow_ground.h"
@@ -16,11 +16,10 @@ namespace xmas {
 #define XMAS_SURFACE XMAS_DISTANCE R"(
 uniform sampler2D noise_tex;
 uniform vec3 world;
-uniform mat4 inv_a;           // clip -> camera-relative point (homogeneous)
+uniform vec3 rays[3];         // the line of sight through a place in the picture (see Frame)
 uniform vec3 row3;            // view depth of a camera-relative point: dot(row3, p)
 vec3 view_dir(vec2 ndc) {
-    vec4 pn = inv_a * vec4(ndc, -1.0, 1.0), pf = inv_a * vec4(ndc, 1.0, 1.0);
-    return normalize(pf.xyz / pf.w - pn.xyz / pn.w);
+    return normalize(rays[0] * ndc.x + rays[1] * ndc.y + rays[2]);
 }
 float distance_of(float depth, vec3 dir) { return distance_along(depth, dir, dot(row3, dir)); }
 // The shaders that store distances also bend the world down from 500 m on: how far, metres.
@@ -49,8 +48,19 @@ constexpr const char* kSettleSample0 = "#version 330 core\n#define SURFACE sampl
 constexpr const char* kSettlePerSample = "#version 400 core\n#define SURFACE sampler2DMS\n#define READ(t) texelFetch(t, ivec2(gl_FragCoord.xy), gl_SampleID)\nuniform sampler2D surface_under;\n"
     "float under() { return texelFetch(surface_under, ivec2(gl_FragCoord.xy), 0).r; }\n";
 
+// A full-screen triangle with the line of sight through each place, as kSkyVertex.
+constexpr const char* kRayVertex = R"(#version 330 core
+out vec3 ray;
+uniform vec3 rays[3];
+void main() {
+    vec2 ndc = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2) * 2.0 - 1.0;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    ray = rays[0] * ndc.x + rays[1] * ndc.y + rays[2];
+}
+)";
+
 constexpr const char* kSettleFragment = XMAS_MAP XMAS_DEPTH XMAS_SURFACE R"(
-in vec2 ndc;
+in vec3 ray;
 layout(location = 0) out vec4 out_color;   // over the surface colour, premultiplied
 layout(location = 1) out vec4 out_tilt;    // what to add to the normal (see kTiltFragment)
 layout(location = 2) out vec4 out_cover;   // snow cover and level open ground
@@ -59,12 +69,16 @@ uniform sampler2D surface_tex, map_lay, wide_tracks;
 uniform sampler2D map_water;  // water on the ground: depth, ..., wet (as the tracks lie)
 uniform int use_water;
 uniform vec4 wide_at;         // the camera's place in the wide tracks, where their texture starts
+uniform sampler2D distant_tracks; // what is cleared beyond them: 45 cm cells
+uniform int use_distant;
+uniform vec4 distant_at;
 uniform float settled;        // 0..1
 uniform int people;
 uniform vec4 person[12];      // a ball around each, relative to the camera
 uniform vec4 skin[144];       // twelve places on each body
 uniform float depth_look;     // how strong mounds and tracks look
 uniform float see_through;    // how much dark ground shows
+uniform float thin;           // how much of any ground shows through the snow
 uniform vec3 to_sun;
 uniform float sun_share;      // how much of the light is direct sun
 uniform float fine_pixel;     // metres a pixel spans at one metre
@@ -93,11 +107,12 @@ void main() {
     float depth = READ(surface_depth).r;
     if (depth >= 0.9999) discard;
     vec4 nl = READ(surface_normal);
+    float dark = under();                                      // (here, with the other surfaces: later on it is slower)
     if (nl.a < 0.25) discard;                                  // lamps, screens, particles: not lit, no snow
     if (nl.a > 0.988 && nl.a < 0.9985) discard;                // marked while it was drawn: a vehicle
     vec3 n = normalize(nl.xyz);
     if (!(n.y > 0.5)) discard;
-    vec3 dir = view_dir(ndc);
+    vec3 dir = normalize(ray);
     float dist = distance_of(depth, dir);
     vec3 rel = dir * dist;
     float keep = (1.0 - smoothstep(3000.0, 8000.0, dist)) * smoothstep(0.15, 0.9, world.y + rel.y + bent_down(rel));
@@ -225,13 +240,21 @@ void main() {
                          textureLod(map_lay, uv + vec2(0.0, e) / MAP_SIZE, 0.0).r - textureLod(map_lay, uv - vec2(0.0, e) / MAP_SIZE, 0.0).r) * 0.3 / (2.0 * e);
         tilt -= rise * settled * 2.2 * (1.0 - smoothstep(35.0, 60.0, dist));
     }
-    // Beyond the sharp tracks the wide ones go on.
+)" R"(    // Beyond the sharp tracks the wide ones go on. (In two strings: one alone can't be as long.)
     vec2 track_here = track > 0.0 ? track_at(uv) : vec2(0.0);
-    float raw = track_here.r * track;
+    float raw = track_here.r * track, distant = 0.0;         // distant: how far it is the distant tracks' (they have only what is a lane)
     if (ground > 0.0 && known < 1.0) {
         vec2 w = wide_at.xy + rel.xz / 458.752;
         vec2 edge = abs(w - 0.5);
-        raw += (1.0 - known) * textureLod(wide_tracks, w + wide_at.zw, 0.0).r * (1.0 - smoothstep(0.42, 0.45, max(edge.x, edge.y)));
+        float most = max(edge.x, edge.y);
+        if (most < 0.45) raw += (1.0 - known) * textureLod(wide_tracks, w + wide_at.zw, 0.0).r * (1.0 - smoothstep(0.42, 0.45, most));
+        if (most > 0.42 && use_distant != 0) {
+            vec2 d = distant_at.xy + rel.xz / 1835.008;
+            edge = abs(d - 0.5);
+            float out_ = max(edge.x, edge.y);
+            distant = smoothstep(0.42, 0.45, most);
+            if (out_ < 0.47) raw += (1.0 - known) * textureLod(distant_tracks, d + distant_at.zw, 0.0).r * distant * (1.0 - smoothstep(0.44, 0.47, out_));
+        }
     }
     press = smoothstep(0.05, 0.36, raw);
     float ridge = track_here.g * track * (1.0 - press);
@@ -243,17 +266,33 @@ void main() {
     float uneven = grain.r * 0.5 + grain.b * 0.3 + grain.g * 0.2 - 0.5, weight = 0.0, left = deep;
     if (raw + ridge > 0.0) {                                  // (untouched snow, most of what is seen, is done with here)
         weight = smoothstep(0.66, 0.86, raw);
+        // Where it is as pressed all around, a plow was here and no wheel: a lane. It goes white slowly at first and sooner at the end; by
+        // itself a lane half snowed in is as pressed as a wheel's track, and would look as one long before.
+        float lane = 0.0;
+        if (distant > 0.5) lane = 1.0;
+        else if (raw > 0.02 && raw < 0.86) {
+            // (in the wide tracks, whose cells are 11 cm: its border comes out soft)
+            for (int i = 0; i < 12; ++i) {
+                float a = float(i) * 2.3999632, r = 0.55 * sqrt((float(i) + 0.8) / 12.0);
+                lane += min(textureLod(wide_tracks, wide_at.xy + (rel.xz + vec2(cos(a), sin(a)) * r) / 458.752 + wide_at.zw, 0.0).r / raw, 1.0);
+            }
+            lane = smoothstep(0.55, 0.95, lane / 12.0);
+        }
+        // (of an hour and a quarter's snow on a cleared road hardly any stays, and most of it comes at the end)
+        weight = mix(weight, 1.0 - pow(1.0 - clamp((raw - 0.04) / 0.84, 0.0, 1.0), 1.9), lane);
         float patches = textureLod(noise_tex, at.yx / 8.0, max(lod - 3.0, 0.0)).r;
         float film = min(deep, 0.0005 + 0.007 * smoothstep(0.35, 0.85, patches));
         // Wheels roll it flat: a packed layer with the ground showing here and there.
         float flat_snow = min(deep, 0.005 + 0.013 * patches + deep * 0.05);
-        left = mix(mix(deep * (1.0 - press * 0.72), flat_snow, smoothstep(0.46, 0.58, raw)), film, weight) + ridge * 0.08;
+        float filled = mix(deep * (1.0 - press * 0.72), flat_snow, smoothstep(0.46, 0.58, raw));
+        filled = mix(filled, max(deep * (1.0 - smoothstep(0.02, 0.34, raw) * 0.72), flat_snow), lane); // (never less than a moment ago)
+        left = mix(filled, film, weight) + ridge * 0.08;
     }
     left = (left + uneven * mix(0.010, 0.007, weight) * min(deep * 60.0, 1.0)) * (1.0 - bare);
-    float seen = see_through > 0.0 ? under() * ground : 0.0; // (less where it lies deep, not the same everywhere)
+    float seen = see_through > 0.0 ? dark * ground : 0.0; // (less where it lies deep, not the same everywhere)
     if (seen > 0.0) seen *= (1.0 - 0.6 * smoothstep(0.06, 0.20, left)) * (0.65 + 0.7 * textureLod(noise_tex, at.yx / 32.0, max(lod - 5.0, 0.0)).r);
     float hold = smoothstep(0.50, 0.72, n.y);
-    float cover = hides(left) * hold * keep * smoothstep(0.10, 0.80, open + uneven * 0.3 * (1.0 - open)) * 0.97;
+    float cover = hides(left) * hold * keep * smoothstep(0.10, 0.80, open + uneven * 0.3 * (1.0 - open)) * (0.97 - thin);
     vec3 snow = mix(vec3(0.76, 0.80, 0.865), vec3(0.89, 0.905, 0.93), clamp(0.35 + uneven * 0.7 + smoothstep(0.02, 0.09, deep) * 0.35 + (turn - 0.5) * 0.3, 0.0, 1.0));
     // Broken lumps: their sides are darker whatever the light.
     if (ridge > 0.05) snow *= 1.0 - smoothstep(0.05, 0.6, ridge) * (0.10 + 0.26 * smoothstep(0.35, 1.1, length(tilt)) + 0.16 * (1.0 - smoothstep(0.35, 0.65, one.b)));
@@ -266,7 +305,7 @@ void main() {
     float wet = mix(1.0, mix(0.42, 0.85, weight), reach_wet) * mix(1.0, 0.45, pool.b * bare); // (what melted dries)
     out_color = vec4(snow * cover, 1.0 - (1.0 - cover) * wet);
 #ifdef ONLY_UNDER
-    out_color = vec4(see_through > 0.0 ? under() : 0.0);
+    out_color = vec4(see_through > 0.0 ? dark : 0.0);
 #endif
     // Normals stay no longer than one, however the tilt is rounded: the game's lamps blow up on longer ones.
     bool tilted = dot(tilt * cover, tilt * cover) > 1e-6;
@@ -360,16 +399,16 @@ void main() {
 }
 )";
 
-// The curtains of thicker snow at a quarter of the size: how thick each of the four sheets is along this line of sight
+// The curtains of thicker snow at an eighth of the size: how thick each of the four sheets is along this line of sight
 // (they change slowly across the picture). Whether a sheet is in front of what is seen is left to the full-size pass.
 constexpr const char* kVeilFragment = "#version 330 core\n" XMAS_COMMON XMAS_LAMPS XMAS_MAP XMAS_SURFACE XMAS_AIR R"(
-in vec2 ndc;
+in vec3 ray;
 out vec4 out_color;
 uniform float veils;          // strength of the curtains
 uniform vec2 veil_drift;      // where the wind has carried them
 uniform vec2 wind_dir;        // unit vector (x, z)
 void main() {
-    vec3 dir = view_dir(ndc);
+    vec3 dir = normalize(ray);
     vec4 v;
     for (int i = 0; i < 4; ++i) {
         float t = i == 0 ? 16.0 : i == 1 ? 34.0 : i == 2 ? 68.0 : 125.0;
@@ -382,13 +421,16 @@ void main() {
 }
 )";
 
-constexpr const char* kAirFragment = "#version 330 core\n" XMAS_COMMON XMAS_LAMPS XMAS_MAP XMAS_SURFACE XMAS_AIR R"(
-in vec2 ndc;
+// Put in front of it: the lamps' halos and the streams over the ground are left out unless they are on (they are off by default).
+constexpr const char* kAirPlain = "#version 330 core\n";
+constexpr const char* kAirAll = "#version 330 core\n#define HALOS_AND_STREAMS\n";
+constexpr const char* kAirFragment = XMAS_COMMON XMAS_LAMPS XMAS_MAP XMAS_SURFACE XMAS_AIR XMAS_HAZE R"(
+in vec3 ray;
 out vec4 out_color;
 uniform sampler2D scene_depth;
 uniform sampler2D surface;    // settled snow: cover, level open ground
 uniform sampler2D glow;       // lamps in the snowy air, quarter size
-uniform sampler2D veil_tex;   // the curtains' four sheets, quarter size (kVeilFragment)
+uniform sampler2D veil_tex;   // the curtains' four sheets, an eighth of the size (kVeilFragment)
 uniform int use_surface, use_glow;
 uniform float veils;          // strength of the curtains
 uniform vec2 veil_drift;      // where the wind has carried them
@@ -410,7 +452,7 @@ float streams(vec2 rel_xz, int layer, float scale) {
 }
 
 void main() {
-    vec3 dir = view_dir(ndc);
+    vec3 dir = normalize(ray);
     float depth = texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0).r;
     float dist = distance_of(depth, dir);
     vec3 rel = dir * dist;
@@ -418,7 +460,9 @@ void main() {
     float a = 0.0;
     vec3 white = albedo * (light_ambient + light_moon + light_sun * 0.85);
 
-    vec2 cover = use_surface != 0 && depth < 0.9999 ? texelFetch(surface, ivec2(gl_FragCoord.xy), 0).rg : vec2(0.0);
+    // (only the glitter up close and the streams ask for it)
+    vec2 cover = use_surface != 0 && depth < 0.9999 && (dist < 28.0 || drifting > 0.0) ? texelFetch(surface, ivec2(gl_FragCoord.xy), 0).rg : vec2(0.0);
+#ifdef HALOS_AND_STREAMS
     float ground = cover.g;
     if (ground > 0.02 && drifting > 0.0 && dist < 140.0 && dir.y < -0.004) {
         // Two layers, at 4 and 30 cm: seen from above they slide over each other.
@@ -432,11 +476,12 @@ void main() {
             a = k;
         }
     }
-    if (veils > 0.0) {
+#endif
+    if (veils > 0.0 && dist > 16.0) {
         // Curtains: sheets of thicker snowfall at four distances, upright and leaning with the wind. Only those wholly in
         // front of what is seen count, so none is cut off by a wall.
         float clear = 1.0;
-        vec4 sheet = texture(veil_tex, gl_FragCoord.xy * 0.25 / vec2(textureSize(veil_tex, 0)));
+        vec4 sheet = texture(veil_tex, gl_FragCoord.xy * 0.125 / vec2(textureSize(veil_tex, 0)));
         for (int i = 0; i < 4; ++i) {
             float t = i == 0 ? 16.0 : i == 1 ? 34.0 : i == 2 ? 68.0 : 125.0;
             float in_front = smoothstep(t, t * 1.6, dist);
@@ -448,6 +493,7 @@ void main() {
         rgb = rgb * (1.0 - k) + c * k;
         a += (1.0 - a) * k;
     }
+#ifdef HALOS_AND_STREAMS
     if (use_glow != 0) {
         // Up from the quarter size, from neighbours at about this distance: no light over the edge of a building.
         vec2 pos = gl_FragCoord.xy * 0.25 - 0.5;
@@ -466,6 +512,7 @@ void main() {
             }
         rgb += sum / max(total, 1e-6);
     }
+#endif
     if (glitter > 0.0 && cover.r > 0.3 && dist < 28.0) {
         // Glitter: single crystals that flash when they mirror the light into the eye. It scales the light already on the
         // snow (a negative alpha brightens what is there), so shade stays calm and a headlight's beam sparkles.
@@ -478,6 +525,13 @@ void main() {
         float turn = fract(h.x + dot(dir, normalize(h.yzw - 0.5)) * 5.0);
         float flash = smoothstep(0.965, 1.0, turn) * step(0.86, h.y) * (1.0 - smoothstep(0.25, 0.5, length(in_cell)));
         a -= (1.0 - a) * flash * glitter * 2.5 * smoothstep(0.3, 0.8, cover.r) * (1.0 - smoothstep(12.0, 28.0, dist));
+    }
+    if (haze_k > 0.0) {                                       // over all of it
+        float hz = haze_at(dir, dist);
+        if (hz > 0.0) {
+            rgb = haze_color(dir) * hz + rgb * (1.0 - hz);
+            a = 1.0 - (1.0 - a) * (1.0 - hz);
+        }
     }
     if (a == 0.0 && rgb == vec3(0.0)) discard;
     out_color = vec4(rgb, a);

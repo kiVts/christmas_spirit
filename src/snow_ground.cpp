@@ -35,7 +35,7 @@ in float height;
 out vec4 color;
 uniform int rolls, scrapes;
 // Kept at their highest: the top, minus the underside, the top of what rolls, minus the underside of what scrapes.
-void main() { color = vec4(height, -height, rolls != 0 ? height : -1000.0, scrapes != 0 ? -height : -1000.0); }
+void main() { color = vec4(height, -height, rolls != 0 ? height : -1000.0, scrapes != 0 ? -height + float(scrapes - 1) * 0.07 : -1000.0); } // (scrapes 2: a blade at work, a little lower than it is)
 )";
 
 // A rectangle of the map (0..1), drawn at its place in the tracks' texture, which wraps around at its edges: four copies.
@@ -48,6 +48,31 @@ void main() {
     uv = mix(rect.xy, rect.zw, c);
     vec2 at = uv + torus - vec2(gl_InstanceID & 1, gl_InstanceID >> 1);
     gl_Position = vec4(at * 2.0 - 1.0, 0.0, 1.0);
+})";
+// ... in squares of 1.12 m, those only where something that moves is low over the ground (in the coarse map of that) or a foot is.
+constexpr const char* kPressVertex = R"(#version 330 core
+uniform vec4 rect;
+uniform vec2 torus;
+uniform sampler2D gaps;
+uniform int use_movers, feet;
+uniform vec4 foot[16];
+out vec2 uv;
+void main() {
+    vec2 c = vec2(gl_VertexID == 1 || gl_VertexID == 2 || gl_VertexID == 4 ? 1.0 : 0.0, gl_VertexID == 2 || gl_VertexID == 4 || gl_VertexID == 5 ? 1.0 : 0.0);
+    ivec2 from = ivec2(floor(rect.xy * 64.0)), size = max(ivec2(ceil(rect.zw * 64.0)) - from, ivec2(1));
+    int square = gl_InstanceID / 4, copy = gl_InstanceID & 3;
+    ivec2 at = from + ivec2(square % size.x, square / size.x);
+    uv = clamp((vec2(at) + c) / 64.0, rect.xy, rect.zw);
+    vec2 shift = torus - vec2(copy & 1, copy >> 1);
+    gl_Position = vec4((uv + shift) * 2.0 - 1.0, 0.0, 1.0);
+    vec2 low = vec2(at) / 64.0 + shift;
+    bool wanted = false;
+    if (square < size.x * size.y && all(lessThan(low, vec2(1.0))) && all(greaterThan(low + 1.0 / 64.0, vec2(0.0)))) {
+        for (int i = 0; i < feet && !wanted; ++i) { vec2 d = abs(foot[i].xy - (vec2(at) + 0.5) * 1.12); wanted = max(d.x, d.y) < 1.1; }
+        if (use_movers != 0)
+            for (int i = 0; i < 64 && !wanted; ++i) wanted = texelFetch(gaps, clamp(at * 4 + ivec2(i & 7, i >> 3) - 2, ivec2(0), ivec2(255)), 0).b < 0.9;
+    }
+    if (!wanted) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 })";
 // Pressed snow: an underside lower than the snow's surface, or the sole of a boot.
 constexpr const char* kPressFragment = R"(#version 330 core
@@ -62,20 +87,33 @@ uniform float lying;
 uniform int use_movers, use_scrapers, feet;
 uniform sampler2D gaps;           // how far over the ground what rolls and what scrapes is at its lowest, every 28 cm
 // The game's wheels hang a little over the ground they drive on, or in it: their lowest point is taken as touching.
-float lift_of(vec2 uv, bool rolls) {
+float lift_of(vec2 uv) {
     ivec2 c = ivec2(uv * 256.0);
     float low = 9.0;
-    for (int z = -2; z <= 2; ++z) for (int x = -2; x <= 2; ++x) {
-        vec2 g = texelFetch(gaps, clamp(c + ivec2(x, z), ivec2(0), ivec2(255)), 0).rg;
-        low = min(low, rolls ? g.x : g.y);
+    for (int z = -2; z <= 2; ++z) for (int x = -2; x <= 2; ++x) low = min(low, texelFetch(gaps, clamp(c + ivec2(x, z), ivec2(0), ivec2(255)), 0).r);
+    return low < 0.25 ? max(low, 0.0) : 0.0;
+}
+// A blade's changes evenly from place to place, and as it comes off the ground: it leaves no steps where it only half touches.
+float blade_lift_of(vec2 uv) {
+    vec2 t = uv * 256.0 - 0.5, f = fract(t);
+    ivec2 c = ivec2(floor(t));
+    vec4 low = vec4(9.0);
+    for (int z = -2; z <= 3; ++z) for (int x = -2; x <= 3; ++x) {
+        float g = texelFetch(gaps, clamp(c + ivec2(x, z), ivec2(0), ivec2(255)), 0).g;
+        if (x < 3 && z < 3) low.x = min(low.x, g);
+        if (x > -2 && z < 3) low.y = min(low.y, g);
+        if (x < 3 && z > -2) low.z = min(low.z, g);
+        if (x > -2 && z > -2) low.w = min(low.w, g);
     }
-    return rolls ? (low < 0.25 ? max(low, 0.0) : 0.0) : (low < 0.15 ? max(low, 0.0) : 0.0);
+    low = max(low, 0.0) * (1.0 - smoothstep(vec4(0.09), vec4(0.17), low));
+    return mix(mix(low.x, low.y, f.x), mix(low.z, low.w, f.x), f.y);
 }
 uniform vec4 foot[16];            // place in the map (metres from its corner), forward
 uniform vec4 shape[16];           // side, apart, width and length over the sole's below
 float gone(float gap, float thick) { return gap < -1.5 ? 0.0 : 1.0 - smoothstep(thick * 0.45, thick * 1.05, gap); }
 // Under what rolls or just stands the snow is packed; under what slides it is gone.
 float press_at(ivec2 c, float thick, vec2 lift) {
+    c = clamp(c, ivec2(0), ivec2(2047));
     vec4 m = texelFetch(movers, c, 0);
     vec2 low = -m.ga;
     if (low.x > 900.0) return 0.0;                          // (nothing over it: the ground isn't read)
@@ -97,19 +135,44 @@ void main() {
     float p = 0.0, ridge = 0.0;
     vec2 lift = vec2(0.0);
     vec4 here = use_movers != 0 ? textureLod(movers, uv, 0.0) : vec4(-1000.0);
-    if (here.b > -900.0) lift.x = lift_of(uv, true);
+    if (here.b > -900.0) lift.x = lift_of(uv);
     bool near_one = false;                                  // most of the map is nowhere near anything that slides
     if (use_scrapers != 0)
         for (int i = 0; i < 9 && !near_one; ++i) near_one = textureLod(movers, uv + vec2(i % 3 - 1, i / 3 - 1) * 0.22 / 71.68, 0.0).a > -900.0;
-    if (near_one) lift.y = lift_of(uv, false);
+    if (near_one) lift.y = blade_lift_of(uv);
     if (use_movers != 0) {
         vec2 t = uv * 2048.0 - 0.5, f = fract(t);
         ivec2 c = ivec2(floor(t));
         // (with nothing over any of the four the press is none: most of the rectangle)
         bool over = false;
         for (int i = 0; i < 4 && !over; ++i) over = !(texelFetch(movers, c + ivec2(i & 1, i >> 1), 0).g < -900.0); // (as press_at: -g > 900 is nothing)
-        float deep = over ? max(textureLod(lay, uv, 0.0).r * 0.3 * lying, 0.025) : 0.0; // even a dusting takes a mark
+        ivec2 mid = ivec2(uv * 2048.0);
+        bool close = over;
+        for (int i = 0; i < 4 && !close; ++i) close = !(texelFetch(movers, clamp(mid + ivec2(i % 2 * 6 - 3, i / 2 * 6 - 3), ivec2(0), ivec2(2047)), 0).g < -900.0);
+        float deep = close ? max(textureLod(lay, uv, 0.0).r * 0.3 * lying, 0.025) : 0.0; // even a dusting takes a mark
         if (over) p = mix(mix(press_at(c, deep, lift), press_at(c + ivec2(1, 0), deep, lift), f.x), mix(press_at(c + ivec2(0, 1), deep, lift), press_at(c + ivec2(1, 1), deep, lift), f.x), f.y);
+        // What isn't a wheel leaves an even edge: a line, not a flight of stairs. (Looked at closely only where there is one.)
+        if (close && here.b < -900.0) {
+            float least = p, most = p;
+            for (int i = 0; i < 8; ++i) {
+                ivec2 o = ivec2(i < 3 ? i : i < 5 ? (i - 3) * 2 : i - 5, i < 3 ? 0 : i < 5 ? 1 : 2) * 3 - 3;
+                float v = press_at(mid + o, deep, lift);
+                least = min(least, v), most = max(most, v);
+            }
+            if (most > least + 0.02) {
+                vec2 a = fract(uv * 2048.0) - 0.5;
+                float all = 0.0, some = 0.0, sum = 0.0;
+                for (int i = 0; i < 49; ++i) {
+                    ivec2 o = ivec2(i % 7 - 3, i / 7 - 3);
+                    vec2 d = vec2(o) - a;
+                    float w = exp(-dot(d, d) * 0.18), v = texelFetch(movers, clamp(mid + o, ivec2(0), ivec2(2047)), 0).b > -900.0 ? 0.0 : press_at(mid + o, deep, lift);
+                    all += w, sum += w * v, some += v > 0.01 ? w : 0.0;
+                }
+                // (softer outward only: up to its very edge it is as pressed as there, however thin the blade, and where one
+                // step's stretch ends and the next one's begins)
+                if (some > 0.0) p = max(p, sum / some * min(some / all * 2.0, 1.0));
+            }
+        }
     }
     if (near_one && p < 0.7) {
         // Beside something that clears: what it pushes up. (Where it goes next it clears that too.)
@@ -401,22 +464,53 @@ uint64_t Movers::key(const MeshDraw& d)
 bool Movers::is_mover(const MeshDraw& d) const
 {
     const auto it = meshes_.find(key(d));
-    return it != meshes_.end() && it->second.mover;
+    return (it != meshes_.end() && it->second.mover) || (d.total && told_.count(Name{d.vertices, d.indices, d.total}.key()));
+}
+
+// (Both come from the same doubles where nothing moved, to the last bit; less than a tenth of a millimetre in a tick is no movement.)
+float Movers::elsewhere(const float* before, const float* now)
+{
+    float went = 0, turned = 0;
+    for (int i = 0; i < 16; ++i) {
+        const float off = std::fabs(now[i] - before[i]);
+        if (!(off < 1e6f)) return 0; // (not a place)
+        (i >= 12 ? went : turned) = std::max(i >= 12 ? went : turned, off);
+    }
+    return went > 1e-4f ? went : turned > 1e-5f ? 1e-4f : 0;
+}
+
+void Movers::told(const Name& mesh, float far_)
+{
+    if (told_.size() >= 65536) told_.clear();
+    Told& t = told_[mesh.key()];
+    t.drawn = clock_, t.vertices = mesh.vertices;
+    if (far_ > 0.02f) t.far_at = clock_;
+}
+
+bool Movers::known(const Name& mesh)
+{
+    const auto it = told_.find(mesh.key());
+    if (it == told_.end()) return false;
+    it->second.drawn = clock_;
+    return true;
 }
 
 namespace {
 // How far a turns into b, radians, and about which axis.
 double turn_between(const float* a, const float* b, V3& axis)
 {
-    double r[3][3], size = 0;
     axis = {};
-    for (int i = 0; i < 3; ++i) size += double(a[i]) * a[i];
-    if (!(size > 1e-9)) return 0;
+    const Axes from = axes_of(a), to = axes_of(b); // (a part stretched by hand turns as any does)
+    if (!from.flat || from.flat != to.flat || from.first != to.first || from.second != to.second) return 0;
+    if (from.flat == 1) {                          // (a line: only where it points is known)
+        const V3 n = cross(from.x, to.x);
+        if (len(n) > 1e-9) axis = n * (1 / len(n));
+        return std::atan2(len(n), dot(from.x, to.x));
+    }
+    double r[3][3];
+    const double p[3][3] = {{from.x.x, from.x.y, from.x.z}, {from.y.x, from.y.y, from.y.z}, {from.z.x, from.z.y, from.z.z}}, q[3][3] = {{to.x.x, to.x.y, to.x.z}, {to.y.x, to.y.y, to.y.z}, {to.z.x, to.z.y, to.z.z}};
     for (int i = 0; i < 3; ++i)
-        for (int j = 0; j < 3; ++j) {
-            r[i][j] = 0;
-            for (int k = 0; k < 3; ++k) r[i][j] += double(b[k * 3 + i]) * a[k * 3 + j] / size;
-        }
+        for (int j = 0; j < 3; ++j) r[i][j] = q[0][i] * p[0][j] + q[1][i] * p[1][j] + q[2][i] * p[2][j];
     const V3 v = {r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]};
     const double s = len(v);
     if (s > 1e-9) axis = v * (1 / s);
@@ -430,22 +524,29 @@ bool Movers::sort(const std::vector<MeshDraw>& draws, V3 offset, double dt, std:
 {
     static constexpr double kJitter = 0.009, kDrift = 0.016, kTurn = 0.012, kNear = 4;
     if (ways) ways->assign(draws.size(), {});
-    ++frame_, clock_ += dt;
+    ++frame_, clock_ += dt, since_ = 0;
     mover.assign(draws.size(), stands);
+    pose_of_.assign(draws.size(), -1);
     std::vector<Mesh*> mesh(draws.size());
     auto& seen = seen_;
     seen.clear();
+    bool grew = false;
     for (size_t i = 0; i < draws.size(); ++i) {
         Mesh& m = *(mesh[i] = &meshes_[key(draws[i])]);
         m.vertices = draws[i].vertices;
+        if (draws[i].total && believes() && (!m.mover || m.by_word))
+            if (const auto word = told_.find(Name{draws[i].vertices, draws[i].indices, draws[i].total}.key()); word != told_.end()) {
+                if (!m.mover) grew = true, ++movers_, moving_.insert(m.vertices), m.mover = m.by_word = true, m.stood = 0;
+                m.said_far = word->second.far_at + 0.2 > clock_;
+            }
         if (m.frame != frame_) {
             if (m.frame + 1 == frame_) m.before.swap(m.now);
-            else m.before.clear();
+            else m.before.clear(), m.came = frame_;
             if (m.before.empty()) m.first.clear();
             m.now.clear();
             m.frame = frame_, m.seen = clock_, m.count = 0;
             m.stepped = m.drifted = m.watched = false;
-            m.way = {}, m.turned = {};
+            m.way = {}, m.turned = {}, m.whirled = 0;
             seen.push_back(&m);
         }
         ++m.count;
@@ -458,15 +559,21 @@ bool Movers::sort(const std::vector<MeshDraw>& draws, V3 offset, double dt, std:
         for (int k = 0; k < 3; ++k) p.at[k] = double(d.world[12 + k]) - (k == 0 ? offset.x : k == 1 ? offset.y : offset.z);
         for (int c = 0; c < 3; ++c)
             for (int r = 0; r < 3; ++r) p.turn[c * 3 + r] = d.world[c * 4 + r];
-        // (looked for where it should have come from: the same parts side by side on a ship under way aren't each other)
-        const V3 went = m.speed * dt;
-        auto nearest = [&](const std::vector<Pose>& of, double& best, V3 from = {}) {
-            const double want[3] = {p.at[0] - from.x, p.at[1] - from.y, p.at[2] - from.z};
+        // (looked for where it should have come from, each as fast as it was itself: the same parts side by side on a ship under way aren't
+        // each other)
+        auto nearest = [&](const std::vector<Pose>& of, double& best, bool goes = false, bool any = true) {
+            // (they are drawn in the same order from frame to frame, mostly: the one that was in its place then is looked at first, and is it if
+            // it is where it should be)
             const Pose* found = nullptr;
             best = kNear;
-            for (const Pose& q : of) {
-                double dist = 0;
-                for (int k = 0; k < 3; ++k) dist = std::max(dist, std::fabs(want[k] - q.at[k]));
+            const ptrdiff_t n = ptrdiff_t(of.size()), guess = std::min(ptrdiff_t(m.now.size()), n - 1);
+            for (ptrdiff_t k = 0; k < 2 * n && best > 0.002; ++k) {       // (then those beside it, farther and farther)
+                const ptrdiff_t at = guess + (k & 1 ? (k + 1) / 2 : -k / 2);
+                if (at < 0 || at >= n) continue;
+                const Pose& q = of[size_t(at)];
+                if (!any && q.taken) continue;
+                const V3 went = goes ? q.speed * dt : V3{};
+                const double dist = std::max({std::fabs(p.at[0] - went.x - q.at[0]), std::fabs(p.at[1] - went.y - q.at[1]), std::fabs(p.at[2] - went.z - q.at[2])});
                 if (dist < best) best = dist, found = &q;
             }
             return found;
@@ -477,17 +584,40 @@ bool Movers::sort(const std::vector<MeshDraw>& draws, V3 offset, double dt, std:
             return turn;
         };
         double step = 0, drift = 0;
-        const Pose* last = nearest(m.before, step, m.mover ? went : V3{});
+        const Pose* last = m.now.size() < kInstances ? nearest(m.before, step, m.mover) : nullptr; // (more of one mesh than that aren't told apart)
+        bool another = false;                         // (one more of them than there were)
+        if (last && last->taken) {
+            double as_well = 0;
+            const Pose* free = m.mover ? nearest(m.before, as_well, true, false) : nullptr;
+            if (free && as_well < step + 0.15) last = free, step = as_well;
+            else another = true;
+        }
         // One more of them than a frame ago, at a new place: it has come into sight, not moved.
         if (last && step > 0.05 && m.count > m.before.size()) last = nullptr;
+        // The blades of a rotor are all in one place: which of them this was a moment ago is told by how fast it went round.
+        if (last && m.before.size() > 1 && turned(*last) > 1e-4) {
+            const Pose* const first = last;
+            double least = 1e9;
+            for (const Pose& q : m.before) {
+                if (q.taken && !another) continue;
+                if (std::max({std::fabs(q.at[0] - first->at[0]), std::fabs(q.at[1] - first->at[1]), std::fabs(q.at[2] - first->at[2])}) > 0.02) continue;
+                V3 axis;
+                const double turn = turn_between(q.turn, p.turn, axis), off = len(axis * turn - V3{0, q.whirl * dt, 0});
+                if (off < least - 1e-6) least = off, last = &q;
+            }
+        }
         if (last) {
             step = 0;
             for (int k = 0; k < 3; ++k) step = std::max(step, std::fabs(p.at[k] - last->at[k]));
         }
         if (!last) {
             if (m.first.size() < kInstances) m.first.push_back(p);
+            p.part = ++parts_, p.speed = m.speed, p.drags = m.drags;
         } else {
             const V3 way = {p.at[0] - last->at[0], p.at[1] - last->at[1], p.at[2] - last->at[2]};
+            p.whirl = last->whirl, p.speed = last->speed, p.way = way, p.dragged = last->dragged, p.tilted = last->tilted, p.drags = last->drags;
+            if (another) p.part = ++parts_;
+            else p.part = last->part, p.glides = last->glides, p.works = last->works, p.thin = last->thin, last->taken = true;
             if (ways) (*ways)[i].moved = way;
             const bool stepped = step > kJitter || turned(*last) > kTurn;
             still += !stepped;
@@ -502,11 +632,15 @@ bool Movers::sort(const std::vector<MeshDraw>& draws, V3 offset, double dt, std:
                 // What turns about a level axis as it goes rolls: a wheel of at most 4 m.
                 V3 axis;
                 const double turn = turn_between(last->turn, p.turn, axis);
-                if (std::fabs(axis.y) < 0.5) m.tilted = m.tilted + axis * (turn / m.count); // (however slowly)
+                if (ways) (*ways)[i].turned = axis * turn;
+                const double round = std::fabs(axis.y) > 0.7 ? (axis.y > 0 ? turn : -turn) / dt : 0;
+                p.whirl = last->whirl + (round - last->whirl) * (1 - std::exp(-dt / 0.08));
+                if (std::fabs(axis.y) > 0.7) m.whirled += (axis.y > 0 ? turn : -turn) / double(m.count); // (a rotor; a vehicle that turns, slowly)
+                if (std::fabs(axis.y) < 0.5) p.tilted = p.tilted + axis * turn; // (however slowly)
                 if (std::fabs(axis.y) < 0.5 && turn > std::max(step - 0.004, 0.0) * 0.24 && turn > 0.12 * dt) m.turned = m.turned + axis * (turn / m.count);
             }
         }
-        if (m.now.size() < kInstances) m.now.push_back(p);
+        if (m.now.size() < kInstances) pose_of_[i] = int(m.now.size()), m.now.push_back(p);
     }
     // All of a sudden nothing stands still: the renderer shifting its origin, not an earthquake. (Out at sea all there is may
     // be one ship under way: there nothing stood still before either.)
@@ -519,8 +653,12 @@ bool Movers::sort(const std::vector<MeshDraw>& draws, V3 offset, double dt, std:
     const bool astray = drifted >= 4 && drifted == watched && still;
     astray_ = astray ? astray_ + 1 : 0;
     const bool all_drifted = astray_ == 2;
-    bool grew = false;
     for (Mesh* m : seen) {
+        // Said to move, and then never seen anywhere else for a long time: whatever the game says there, it isn't that.
+        if (m->by_word && !shifted && !astray) {
+            if (len(m->way) > 2e-3) m->by_word = false;
+            else if (std::exchange(m->said_far, false) && ++m->stood > 600) m->by_word = false, ++astray_told_;
+        }
         if (all_drifted && !m->mover) m->first = m->now, m->moves = 0;
         else if (!shifted && !astray && !m->mover) {
             m->moves = m->stepped || m->drifted ? m->moves + 1 : std::max(m->moves - 1, 0);
@@ -534,6 +672,7 @@ bool Movers::sort(const std::vector<MeshDraw>& draws, V3 offset, double dt, std:
         const double soon = 1 - std::exp(-dt / 0.08);
         if (dt > 1e-4) m->speed = m->speed + (m->way * (1 / dt) - m->speed) * soon;
         if (dt > 1e-4) m->spin = m->spin + (m->turned * (1 / dt) - m->spin) * soon;
+        if (dt > 1e-4) m->whirl += (m->whirled / dt - m->whirl) * soon;
         const double speed = len(m->speed);
         m->rolling = len(m->spin) > std::max(0.1, speed * 0.2);
         // Over half a turn one way, however long it takes: no arm or shovel goes that far, and back again takes it off.
@@ -544,11 +683,17 @@ bool Movers::sort(const std::vector<MeshDraw>& draws, V3 offset, double dt, std:
         m->slid = m->rolling || !m->roller ? 0 : m->slid + (speed > 0.3 ? speed * dt : 0);
         if (m->slid > 10) m->roller = false, m->rolled = {}, m->slid = 0;
         // What scrapes has gone a little way along the ground without turning. What drops on its wheels, or sets off on them, hasn't.
-        const double along = std::hypot(m->speed.x, m->speed.z);
-        if (!m->mover || m->roller || len(m->tilted) > 0.15) m->dragged = 0, m->tilted = {};
-        else if (!m->rolling && along > 0.08) m->dragged += along * dt;
         const bool dragged = m->drags;
-        m->drags = !m->roller && (m->drags || m->dragged > 1.5);
+        m->dragged = 0;
+        for (Pose& p : m->now) {
+            if (dt > 1e-4) p.speed = p.speed + (p.way * (1 / dt) - p.speed) * soon;
+            const double along = std::hypot(p.speed.x, p.speed.z);
+            if (!m->mover || m->roller || len(p.tilted) > 0.15) p.dragged = 0, p.tilted = {};
+            else if (!m->rolling && along > 0.08) p.dragged += along * dt;
+            p.drags = !m->roller && (p.drags || p.dragged > 1.5);
+            m->dragged = std::max(m->dragged, p.dragged), m->drags = m->drags || p.drags;
+        }
+        m->drags = m->drags && !m->roller;
         if ((m->roller != wheel || m->drags != dragged) && changes_.size() < 1000) {
             const double* at = m->now.empty() ? nullptr : m->now[0].at;
             changes_.push_back({m->vertices, m->count, at ? V3{at[0], at[1], at[2]} : V3{}, speed, len(m->spin), len(m->rolled), m->dragged, m->roller ? "a wheel" : m->drags ? "scrapes" : wheel ? "no wheel" : "doesn't scrape"});
@@ -560,10 +705,18 @@ bool Movers::sort(const std::vector<MeshDraw>& draws, V3 offset, double dt, std:
         if (!ways) continue;
         Way& w = (*ways)[i];
         if (shifted || !m.mover) w = {};
-        w.scrapes = m.mover && !m.roller && !m.rolling && m.drags && std::hypot(m.speed.x, m.speed.z) > 0.08;
+        const Pose* p = pose_of_[i] >= 0 ? &m.now[size_t(pose_of_[i])] : nullptr; // (none: one of hundreds)
+        const V3 speed = p ? p->speed : m.speed;
+        const bool slides = m.mover && !m.roller && !m.rolling && (p ? p->drags : m.drags);
+        w.glides = slides && p && p->glides, w.scrapes = slides && !w.glides && std::hypot(speed.x, speed.z) > 0.08, w.works = w.scrapes && p && p->works, w.thin = w.works && p->thin;
     }
     if (frame_ % 900 == 0) {
         moving_.clear();
+        std::erase_if(told_, [&](const auto& t) { return t.second.drawn + 1000 < clock_; });
+        if (believes())
+            for (const auto& t : told_) moving_.insert(t.second.vertices);
+        else
+            told_.clear();
         for (auto it = meshes_.begin(); it != meshes_.end();) {
             // (a vehicle left behind is still one later on)
             if (it->second.frame + 600 < frame_ && (!it->second.mover || it->second.seen + 1000 < clock_)) {
@@ -598,7 +751,7 @@ bool GroundMap::init()
     glGetIntegerv(PIXEL_PACK_BUFFER_BINDING, &pack);
     clear_ = Renderer::link(kFullVertex, kFlatFragment, "track tiles", log_);
     heights_ = Renderer::link(kHeightVertex, kHeightFragment, "ground height", log_);
-    press_ = Renderer::link(kPatchVertex, kPressFragment, "snow track", log_);
+    press_ = Renderer::link(kPressVertex, kPressFragment, "snow track", log_);
     fill_ = Renderer::link(kPatchVertex, kFlatFragment, "snow refill", log_);
     widen_ = Renderer::link(kPatchVertex, kCopyFragment, "wide snow track", log_);
     bake_ = Renderer::link(kFullVertex, kBakeFragment, "snow depth", log_);
@@ -625,11 +778,14 @@ bool GroundMap::init()
     glBindBuffer(PIXEL_PACK_BUFFER, pack);
     ground_ = make_texture(DEPTH_COMPONENT32F, kCells, DEPTH_COMPONENT, FLOAT_TYPE, NEAREST, CLAMP_TO_EDGE);
     next_ground_ = make_texture(DEPTH_COMPONENT32F, kCells, DEPTH_COMPONENT, FLOAT_TYPE, NEAREST, CLAMP_TO_EDGE);
-    movers_tex_ = make_texture(RGBA16F, kCells, RGBA, FLOAT_TYPE, NEAREST, CLAMP_TO_EDGE);
+    // (in half as many bits a height a few metres from the camera's is told in steps of 8 mm: on a slope they made a pattern of dots along what slid there)
+    movers_tex_ = make_texture(RGBA32F, kCells, RGBA, FLOAT_TYPE, NEAREST, CLAMP_TO_EDGE);
     far_ = make_texture(DEPTH_COMPONENT32F, kFarCells, DEPTH_COMPONENT, FLOAT_TYPE, NEAREST, CLAMP_TO_EDGE);
     next_far_ = make_texture(DEPTH_COMPONENT32F, kFarCells, DEPTH_COMPONENT, FLOAT_TYPE, NEAREST, CLAMP_TO_EDGE);
     tracks_ = make_texture(RG8, kSharpCells, RG, UNSIGNED_BYTE, LINEAR, REPEAT);
     wide_tracks_ = make_texture(R8, kTrackCells, RED, UNSIGNED_BYTE, LINEAR, REPEAT);
+    distant_ = make_texture(R8, kDistantCells, RED, UNSIGNED_BYTE, LINEAR, REPEAT); // (without it: as far as the wide ones go)
+    distant_part_ = make_texture(R8, kDistantTile, RED, UNSIGNED_BYTE, NEAREST, CLAMP_TO_EDGE);
     lay_ = make_texture(RGBA16, kLayCells, RGBA, UNSIGNED_SHORT, LINEAR, CLAMP_TO_EDGE);
     next_lay_ = make_texture(RGBA16, kLayCells, RGBA, UNSIGNED_SHORT, LINEAR, CLAMP_TO_EDGE);
     small_gaps_ = make_texture(RGBA32F, kSmall, RGBA, FLOAT_TYPE, NEAREST, CLAMP_TO_EDGE);
@@ -674,8 +830,9 @@ void GroundMap::draw_meshes(const std::vector<MeshDraw>& draws, bool movers, V3 
         m[14] = float(double(d.world[14]) - origin.z);
         if (!std::isfinite(m[12] + m[13] + m[14])) continue;
         if (movers && (std::fabs(m[12]) > kSize || std::fabs(m[14]) > kSize)) continue;
-        if (movers && rolling != (kind == Movers::rolls)) glUniform1i(rolls, rolling = kind == Movers::rolls);
-        if (const int now = sorted && ways_[i].scrapes; movers && scraping != now) glUniform1i(scrapes, scraping = now);
+        // (what glides hangs a little over the ground as wheels do, on wheels nobody sees: pressed as they are)
+        if (const int now = kind == Movers::rolls || (sorted && ways_[i].glides); movers && rolling != now) glUniform1i(rolls, rolling = now);
+        if (const int now = sorted && ways_[i].scrapes ? 1 + ways_[i].works : 0; movers && scraping != now) glUniform1i(scrapes, scraping = now);
         if (vertices != d.vertices) {
             vertices = d.vertices;
             glBindBuffer(ARRAY_BUFFER, vertices);
@@ -683,19 +840,43 @@ void GroundMap::draw_meshes(const std::vector<MeshDraw>& draws, bool movers, V3 
         }
         if (indices != d.indices) glBindBuffer(ELEMENT_ARRAY_BUFFER, indices = d.indices);
         // What is fast is drawn all along its way since the last frame: no gaps in its track.
+        // (what scrapes turns as well: the ends of a blade go far as a car spins round, its middle hardly)
         int steps = 1;
-        if (sweep && sorted) steps = std::clamp(int(std::ceil(len(ways_[i].moved) / 0.10)), 1, 16);
+        double turns = 0;
+        if (sweep && sorted) {
+            if (ways_[i].scrapes) turns = len(ways_[i].turned);
+            if (turns < 0.002 || turns > 1.0) turns = 0;
+            // (a blade tipped forward touches with its edge alone, a few centimetres of it)
+            const bool finely = ways_[i].scrapes && extra > 400;
+            steps = std::clamp(int(std::ceil((len(ways_[i].moved) + turns * 5) / (!finely ? 0.10 : ways_[i].thin ? 0.022 : 0.045))), 1, finely ? 28 : 16);
+        }
         if (steps > 1 && (extra -= steps) < 0) steps = 1;
         const float end[3] = {m[12], m[13], m[14]};
+        float held[12];
+        std::memcpy(held, m, sizeof held);
         const V3 moved = steps > 1 ? ways_[i].moved : V3{};
-        for (int s = steps - 1; s >= 0; --s) {
+        // (a sheet has its edges drawn after it, all along its way as well)
+        const int times = movers && sorted && ways_[i].thin ? 2 * steps : steps;
+        for (int n = times - 1; n >= 0; --n) {
+            if (times > steps && (n == times - 1 || n == steps - 1)) glPolygonMode(0x0408 /* FRONT_AND_BACK */, n < steps ? 0x1B01 /* LINE */ : 0x1B02 /* FILL */);
+            const int s = n % steps;
             const float back = float(s) / float(steps);
             m[12] = end[0] - float(moved.x) * back;
             m[13] = end[1] - float(moved.y) * back;
             m[14] = end[2] - float(moved.z) * back;
+            if (turns > 0 && steps > 1) {
+                const V3 axis = ways_[i].turned * (1 / turns);
+                const double c = std::cos(turns * back), n = -std::sin(turns * back);
+                for (int k = 0; k < 3; ++k) {
+                    const V3 v = {held[k * 4], held[k * 4 + 1], held[k * 4 + 2]}, on = axis * (dot(axis, v) * (1 - c)),
+                             across = {axis.y * v.z - axis.z * v.y, axis.z * v.x - axis.x * v.z, axis.x * v.y - axis.y * v.x};
+                    m[k * 4] = float(v.x * c + across.x * n + on.x), m[k * 4 + 1] = float(v.y * c + across.y * n + on.y), m[k * 4 + 2] = float(v.z * c + across.z * n + on.z);
+                }
+            }
             glUniformMatrix4fv(world, 1, 0, m);
             glDrawElements(TRIANGLES, d.count, UNSIGNED_SHORT, reinterpret_cast<const void*>(uintptr_t(uint32_t(d.first)) * 2));
         }
+        if (times > steps) glPolygonMode(0x0408, 0x1B02);
     }
     glBindBuffer(ELEMENT_ARRAY_BUFFER, 0); // (kept by our own vertex array: the game may delete its buffer)
 }
@@ -791,7 +972,7 @@ void GroundMap::read_pressed(long long wx, long long wz, bool leaving)
             if (inside(part, now)) { ++it; continue; } // (all of it stays: read as usual)
         } else {
             const auto due = read_at_.find(it->first);
-            // (one a frame, each tile twice a second at most, every 2 s while reads find nothing new there: someone standing
+            // (one a frame, each tile three times a second at most, every 2 s while reads find nothing new there: someone standing
             // about presses again every frame)
             if (started >= 1 || reads_.size() >= 8 || (due != read_at_.end() && share_clock_ < due->second)) { ++it; continue; }
         }
@@ -827,7 +1008,7 @@ void GroundMap::read_pressed(long long wx, long long wz, bool leaving)
         const int ox = int(part.a0 - tile.a0), oz = int(part.b0 - tile.b0), w = int(part.a1 - part.a0), h = int(part.b1 - part.b0);
         glReadPixels(tx, tz, w, h, RG, UNSIGNED_BYTE, reinterpret_cast<void*>(intptr_t(2 * (size_t(oz) * share::kTile + size_t(ox)))));
         reads_.push_back({int32_t(x), int32_t(z), ox, oz, w, h, buffer, glFenceSync(SYNC_GPU_COMMANDS_COMPLETE, 0)});
-        read_at_[it->first] = share_clock_ + 0.5;
+        read_at_[it->first] = share_clock_ + 0.3;
         it = dirty_.erase(it);
         ++started;
     }
@@ -913,6 +1094,17 @@ bool GroundMap::wants_shared(int32_t x, int32_t z, uint32_t version) const
     return false;
 }
 
+bool GroundMap::wants_wide(int32_t x, int32_t z, uint32_t version) const
+{
+    if (!init_ || off_ || !valid_ || !tiles_valid_) return false;
+    const Span wide{(tile_x_ - kTiles / 2) * TrackStore::kTile, (tile_x_ + kTiles / 2) * TrackStore::kTile,
+                    (tile_z_ - kTiles / 2) * TrackStore::kTile, (tile_z_ + kTiles / 2) * TrackStore::kTile};
+    const Span spans{x * (long long)kShareWide, x * (long long)kShareWide + kShareWide, z * (long long)kShareWide, z * (long long)kShareWide + kShareWide};
+    if (cut(spans, wide).empty()) return false;
+    const auto it = form_put_.find(share_key(x, z));
+    return it == form_put_.end() || it->second != version;
+}
+
 void GroundMap::shared_is(int32_t x, int32_t z, uint32_t before, uint32_t after)
 {
     const uint64_t key = share_key(x, z);
@@ -922,7 +1114,7 @@ void GroundMap::shared_is(int32_t x, int32_t z, uint32_t before, uint32_t after)
     }
 }
 
-void GroundMap::put_shared(int32_t x, int32_t z, const uint8_t* cells, uint32_t version)
+void GroundMap::put_shared(int32_t x, int32_t z, const uint8_t* cells, const uint8_t* far_form, uint32_t version)
 {
     if (!init_ || off_ || !valid_) return;
     const uint64_t key = share_key(x, z);
@@ -930,14 +1122,15 @@ void GroundMap::put_shared(int32_t x, int32_t z, const uint8_t* cells, uint32_t 
     const Span sharp{cx_ - kSharpCells / 2, cx_ + kSharpCells / 2, cz_ - kSharpCells / 2, cz_ + kSharpCells / 2};
     const Span in_sharp = cut(tile, sharp);
     const auto sp = sharp_put_.find(key);
-    const bool to_sharp = !in_sharp.empty() && (sp == sharp_put_.end() || sp->second != version);
+    const bool to_sharp = cells && !in_sharp.empty() && (sp == sharp_put_.end() || sp->second != version);
     Span in_wide{0, 0, 0, 0};
     const Span spans{x * (long long)kShareWide, x * (long long)kShareWide + kShareWide, z * (long long)kShareWide, z * (long long)kShareWide + kShareWide};
     if (tiles_valid_)
         in_wide = cut(spans, Span{(tile_x_ - kTiles / 2) * TrackStore::kTile, (tile_x_ + kTiles / 2) * TrackStore::kTile,
                                   (tile_z_ - kTiles / 2) * TrackStore::kTile, (tile_z_ + kTiles / 2) * TrackStore::kTile});
-    const auto wp = wide_put_.find(key);
-    const bool to_wide = !in_wide.empty() && (wp == wide_put_.end() || wp->second != version);
+    auto& wide_has = cells ? wide_put_ : form_put_;
+    const auto wp = wide_has.find(key);
+    const bool to_wide = !in_wide.empty() && (wp == wide_has.end() || wp->second != version);
     if (!to_sharp && !to_wide) return;
 
     static constexpr GLenum kState[5] = {PIXEL_UNPACK_BUFFER_BINDING, UNPACK_ALIGNMENT, UNPACK_ROW_LENGTH, UNPACK_SKIP_ROWS, UNPACK_SKIP_PIXELS};
@@ -976,21 +1169,12 @@ void GroundMap::put_shared(int32_t x, int32_t z, const uint8_t* cells, uint32_t 
         if (ok) sharp_put_[key] = version, tracks_changed_ = true;
     }
     if (ok && to_wide) {
-        // The wide cells: the mean of the pressed values of the sharp cells whose centres fall in each.
-        uint8_t wide[kShareWide * kShareWide];
-        for (int j = 0; j < kShareWide; ++j)
-            for (int i = 0; i < kShareWide; ++i) {
-                const int a0 = int(std::ceil(i * 3.2 - 0.5)), a1 = int(std::ceil((i + 1) * 3.2 - 0.5));
-                const int b0 = int(std::ceil(j * 3.2 - 0.5)), b1 = int(std::ceil((j + 1) * 3.2 - 0.5));
-                unsigned sum = 0, n = 0;
-                for (int b = b0; b < b1; ++b)
-                    for (int a = a0; a < a1; ++a) sum += cells[2 * (size_t(b) * share::kTile + size_t(a))], ++n;
-                wide[j * kShareWide + i] = uint8_t(n ? (sum + n / 2) / n : 0);
-            }
+        uint8_t wide[share::kWideBytes];
+        if (cells) share::wide_of(cells, wide);
         glBindTexture(TEXTURE_2D, share_wide_);
-        glTexSubImage2D(TEXTURE_2D, 0, 0, 0, kShareWide, kShareWide, RED, UNSIGNED_BYTE, wide);
+        glTexSubImage2D(TEXTURE_2D, 0, 0, 0, kShareWide, kShareWide, RED, UNSIGNED_BYTE, cells ? wide : far_form);
         ok = draw(wide_tracks_, kTrackCells, in_wide.a0 + kTrackCells / 2, in_wide.b0 + kTrackCells / 2, in_wide, in_wide.a0 - spans.a0, in_wide.b0 - spans.b0);
-        if (ok) wide_put_[key] = version, tracks_changed_ = true;
+        if (ok) wide_has[key] = version, tracks_changed_ = true;
     }
     glBindTexture(TEXTURE_2D, 0);
     for (int i = 1; i < 5; ++i) glPixelStorei(kState[i], state[i]);
@@ -1021,19 +1205,134 @@ void GroundMap::forget_wide(long long x, long long z)
     const long long x0 = floor_div(x * TrackStore::kTile, kShareWide), x1 = floor_div(x * TrackStore::kTile + TrackStore::kTile - 1, kShareWide);
     const long long z0 = floor_div(z * TrackStore::kTile, kShareWide), z1 = floor_div(z * TrackStore::kTile + TrackStore::kTile - 1, kShareWide);
     for (long long b = z0; b <= z1; ++b)
-        for (long long a = x0; a <= x1; ++a) wide_put_.erase(share_key(a, b));
+        for (long long a = x0; a <= x1; ++a) wide_put_.erase(share_key(a, b)), form_put_.erase(share_key(a, b));
 }
 
 void GroundMap::forget_shared()
 {
     ++share_epoch_;
-    sharp_put_.clear(), wide_put_.clear(), dirty_.clear(), read_at_.clear();
+    sharp_put_.clear(), wide_put_.clear(), form_put_.clear(), dirty_.clear(), read_at_.clear();
     for (const SharedRead& r : reads_) glDeleteSync(r.fence), glDeleteBuffers(1, &r.buffer);
     reads_.clear();
     last_read_.clear();
 }
 
-void GroundMap::tiles_near(V3 eye, double radius, std::vector<std::pair<int32_t, int32_t>>& out)
+// Cells into the distant tracks, the higher value of each. (GL state: any; left with its own target, program and blending.)
+void GroundMap::add_distant(const uint8_t* cells, int n, long long a, long long b)
+{
+    if (!target(distant_, 0)) return;
+    static constexpr GLenum kState[5] = {PIXEL_UNPACK_BUFFER_BINDING, UNPACK_ALIGNMENT, UNPACK_ROW_LENGTH, UNPACK_SKIP_ROWS, UNPACK_SKIP_PIXELS};
+    GLint state[5] = {};
+    for (int i = 0; i < 5; ++i) glGetIntegerv(kState[i], &state[i]);
+    glBindBuffer(PIXEL_UNPACK_BUFFER, 0);
+    for (int i = 1; i < 5; ++i) glPixelStorei(kState[i], i == 1 ? 1 : 0);
+    glActiveTexture(TEXTURE0);
+    glBindTexture(TEXTURE_2D, distant_part_);
+    glTexSubImage2D(TEXTURE_2D, 0, 0, 0, n, n, RED, UNSIGNED_BYTE, cells);
+    for (int i = 1; i < 5; ++i) glPixelStorei(kState[i], state[i]);
+    glBindBuffer(PIXEL_UNPACK_BUFFER, GLuint(state[0]));
+    glEnable(BLEND);
+    glBlendEquationSeparate(MAX_OP, MAX_OP);
+    glBindVertexArray(empty_vao_);
+    glViewport(0, 0, kDistantCells, kDistantCells);
+    glUseProgram(share_put_);
+    glUniform1i(u(share_put_, "cells"), 0);
+    glUniform2f(u(share_put_, "origin"), float(((a + kDistantCells / 2) % kDistantCells + kDistantCells) % kDistantCells), float(((b + kDistantCells / 2) % kDistantCells + kDistantCells) % kDistantCells));
+    glUniform2f(u(share_put_, "extent"), float(n), float(n));
+    glUniform1f(u(share_put_, "size"), float(kDistantCells));
+    glUniform2i(u(share_put_, "from"), 0, 0);
+    glDrawArraysInstanced(TRIANGLES, 0, 6, 4);
+    glBindTexture(TEXTURE_2D, 0);
+}
+
+// The distant tracks around the camera: tiles that come into reach are emptied, and get what the store has of them, a few a frame.
+void GroundMap::follow_distant(V3 eye)
+{
+    if (!distant_ || !distant_part_) return;
+    const long long tx = std::llround(eye.x / kTileSize), tz = std::llround(eye.z / kTileSize), half = kDistantTiles / 2;
+    const bool whole = !distant_valid_ || std::llabs(tx - distant_x_) >= kDistantTiles || std::llabs(tz - distant_z_) >= kDistantTiles;
+    if (whole || tx != distant_x_ || tz != distant_z_) {
+        if (!target(distant_, 0)) return;
+        ++distant_epoch_;
+        const auto was_in = [&](long long x, long long z) { return !whole && x >= distant_x_ - half && x < distant_x_ + half && z >= distant_z_ - half && z < distant_z_ + half; };
+        glDisable(BLEND);
+        glUseProgram(clear_);
+        glUniform1f(u(clear_, "value"), 0);
+        glBindVertexArray(empty_vao_);
+        if (whole) {
+            glViewport(0, 0, kDistantCells, kDistantCells);
+            glDrawArrays(TRIANGLES, 0, 3);
+            distant_put_.clear(), distant_due_.clear();
+        }
+        std::vector<std::pair<long long, long long>> due;
+        for (long long z = tz - half; z < tz + half; ++z)
+            for (long long x = tx - half; x < tx + half; ++x) {
+                if (was_in(x, z)) continue;
+                if (!whole) {
+                    glViewport(int(((x + half) % kDistantTiles + kDistantTiles) % kDistantTiles) * kDistantTile, int(((z + half) % kDistantTiles + kDistantTiles) % kDistantTiles) * kDistantTile, kDistantTile, kDistantTile);
+                    glDrawArrays(TRIANGLES, 0, 3);
+                }
+                if (store_.has(int(x), int(z))) due.push_back({x, z});
+            }
+        if (!whole)                                           // (shared tiles over what was emptied, and those out of reach)
+            std::erase_if(distant_put_, [&](const auto& p) {
+                const long long x = int32_t(uint32_t(p.first >> 32)), z = int32_t(uint32_t(p.first));
+                const long long x0 = floor_div(x * kShareWide, TrackStore::kTile), x1 = floor_div(x * kShareWide + kShareWide - 1, TrackStore::kTile);
+                const long long z0 = floor_div(z * kShareWide, TrackStore::kTile), z1 = floor_div(z * kShareWide + kShareWide - 1, TrackStore::kTile);
+                for (long long b = z0; b <= z1; ++b)
+                    for (long long a = x0; a <= x1; ++a)
+                        if (!was_in(a, b) || a < tx - half || a >= tx + half || b < tz - half || b >= tz + half) return true;
+                return false;
+            });
+        distant_x_ = tx, distant_z_ = tz, distant_valid_ = true;
+        const auto away = [&](const std::pair<long long, long long>& t) { return std::max(std::llabs(t.first - tx), std::llabs(t.second - tz)); };
+        std::sort(due.begin(), due.end(), [&](const auto& a, const auto& b) { return away(a) > away(b); });
+        distant_due_.insert(distant_due_.begin(), due.begin(), due.end());
+    }
+    static thread_local std::vector<uint8_t> cells(TrackStore::kCells), small_(size_t(kDistantTile) * kDistantTile);
+    for (int most = 2; most > 0 && !distant_due_.empty(); --most) {
+        const auto [x, z] = distant_due_.back();
+        distant_due_.pop_back();
+        if (x < tx - half || x >= tx + half || z < tz - half || z >= tz + half || !store_.peek(int(x), int(z), cells.data(), filled_)) continue;
+        distant_of(cells.data(), TrackStore::kTile, small_.data());
+        add_distant(small_.data(), kDistantTile, x * kDistantTile, z * kDistantTile);
+        tracks_changed_ = true;
+    }
+}
+
+bool GroundMap::wants_distant(int32_t x, int32_t z, uint32_t version) const
+{
+    if (!init_ || off_ || !valid_ || !distant_valid_) return false;
+    // (all of it in reach; not under the middle of the wide ones, which show it better: there it is wanted when they move on)
+    const long long x0 = floor_div(x * (long long)kShareWide, TrackStore::kTile), x1 = floor_div(x * (long long)kShareWide + kShareWide - 1, TrackStore::kTile);
+    const long long z0 = floor_div(z * (long long)kShareWide, TrackStore::kTile), z1 = floor_div(z * (long long)kShareWide + kShareWide - 1, TrackStore::kTile);
+    constexpr long long half = kDistantTiles / 2, kNear = 5;
+    if (x0 < distant_x_ - half || x1 >= distant_x_ + half || z0 < distant_z_ - half || z1 >= distant_z_ + half) return false;
+    if (std::max(std::llabs(x0 - distant_x_), std::llabs(x1 - distant_x_)) < kNear && std::max(std::llabs(z0 - distant_z_), std::llabs(z1 - distant_z_)) < kNear) return false;
+    const auto it = distant_put_.find(share_key(x, z));
+    return it == distant_put_.end() || it->second != version;
+}
+
+void GroundMap::put_distant(int32_t x, int32_t z, const uint8_t* wide, uint32_t version)
+{
+    if (!wants_distant(x, z, version)) return;
+    constexpr int n = kShareWide / kDistantOf;
+    static_assert(n * kDistantOf == kShareWide && n <= kDistantTile);
+    uint8_t cells[size_t(n) * n];
+    distant_of(wide, kShareWide, cells);
+    glBindFramebuffer(DRAW_FRAMEBUFFER, fb_);
+    glDisable(DEPTH_TEST);
+    glDisable(CULL_FACE);
+    glDisable(SCISSOR_TEST);
+    glDisable(STENCIL_TEST);
+    glDepthMask(0);
+    glColorMask(1, 1, 1, 1);
+    add_distant(cells, n, x * (long long)n, z * (long long)n);
+    distant_put_[share_key(x, z)] = version;
+    target(0, 0);
+}
+
+void GroundMap::tiles_near(V3 eye, double radius, std::vector<std::pair<int32_t, int32_t>>& out, bool square)
 {
     out.clear();
     const double size = share::kTileMetres;
@@ -1045,7 +1344,7 @@ void GroundMap::tiles_near(V3 eye, double radius, std::vector<std::pair<int32_t,
             const double dx = std::max({double(x) * size - eye.x, 0.0, eye.x - double(x + 1) * size});
             const double dz = std::max({double(z) * size - eye.z, 0.0, eye.z - double(z + 1) * size});
             const double d = std::sqrt(dx * dx + dz * dz);
-            if (d <= radius && share::tile_in_reach(int32_t(x), int32_t(z))) found.push_back({d, {int32_t(x), int32_t(z)}});
+            if ((square ? std::max(dx, dz) : d) <= radius && share::tile_in_reach(int32_t(x), int32_t(z))) found.push_back({d, {int32_t(x), int32_t(z)}});
         }
     std::sort(found.begin(), found.end());
     for (const auto& f : found) out.push_back(f.second);
@@ -1059,7 +1358,8 @@ void GroundMap::new_world()
 
 void GroundMap::melt()
 {
-    valid_ = far_valid_ = tiles_valid_ = false;
+    valid_ = far_valid_ = tiles_valid_ = distant_valid_ = false;
+    distant_due_.clear();
     next_step_ = -1;
     far_parts_.restart();
     known_ground_ = false;
@@ -1146,7 +1446,7 @@ void GroundMap::collect_tiles(bool wait)
         if (state != ALREADY_SIGNALED && state != CONDITION_SATISFIED && !wait) break;
         glBindBuffer(PIXEL_PACK_BUFFER, group.buffer);
         if (const auto* data = static_cast<const uint8_t*>(glMapBufferRange(PIXEL_PACK_BUFFER, 0, intptr_t((last - done + 1) * TrackStore::kCells), MAP_READ_BIT))) {
-            for (size_t i = done; i <= last; ++i) store_.put(int(kept_[i].x), int(kept_[i].z), data + kept_[i].at, kept_[i].filled);
+            for (size_t i = done; i <= last; ++i) store_.put(int(kept_[i].x), int(kept_[i].z), data + kept_[i].at, kept_[i].filled), distant_due_.push_back({kept_[i].x, kept_[i].z});
             glUnmapBuffer(PIXEL_PACK_BUFFER);
         }
         glBindBuffer(PIXEL_PACK_BUFFER, 0);
@@ -1296,6 +1596,7 @@ bool GroundMap::between(const std::vector<MeshDraw>& draws, const std::vector<Me
 {
     take_heights();
     sorted_ = nullptr; // (mover_ and ways_ belong to the last step's draws)
+    movers_.later(dt);
     drawing_state();
     bool ok = !to_press_.due || tracks(eye, noise, lying, refill, press);
     std::optional<SnowClock::Span> timed;
@@ -1428,7 +1729,7 @@ bool GroundMap::step(const std::vector<MeshDraw>& draws, const std::vector<MeshD
     bool scrapers = false;
     for (const Movers::Way& w : ways_) most = std::max(most, len(w.moved)), scrapers = scrapers || w.scrapes;
     fastest_ = dt > 1e-4 ? most / dt : 0;
-    const bool fast = most > 0.10;
+    const bool fast = most > (scrapers ? 0.03 : 0.10); // (what scrapes leaves gaps sooner)
     if (have_movers_) ok = ok && draw_movers(draws, offset, fast);
     if (ok && have_movers_ && press && target(small_gaps_, 0)) {
         glViewport(0, 0, kSmall, kSmall);
@@ -1473,8 +1774,9 @@ bool GroundMap::step(const std::vector<MeshDraw>& draws, const std::vector<MeshD
     for (size_t i = 0; i < draws.size(); ++i) {
         if (!mover_[i]) continue;
         const MeshDraw& d = draws[i];
-        const bool scrapes = i < ways_.size() && ways_[i].scrapes;
-        mix(&mover_[i], 1), mix(&scrapes, 1), mix(&d.vertices, sizeof d.vertices), mix(&d.first, sizeof d.first), mix(&d.count, sizeof d.count),
+        const char scrapes = i < ways_.size() ? char(ways_[i].scrapes + ways_[i].works) : char(0);
+        const bool glides = i < ways_.size() && ways_[i].glides;
+        mix(&mover_[i], 1), mix(&scrapes, 1), mix(&glides, 1), mix(&d.vertices, sizeof d.vertices), mix(&d.first, sizeof d.first), mix(&d.count, sizeof d.count),
             mix(d.world, sizeof d.world);
         to_press_.include(double(d.world[12]) - offset.x - corner_of(cx_), double(d.world[14]) - offset.z - corner_of(cz_), 14);
     }
@@ -1537,7 +1839,15 @@ bool GroundMap::tracks(V3 eye, unsigned noise, double lying, double refill, bool
             glBlendEquationSeparate(FUNC_REVERSE_SUBTRACT, FUNC_REVERSE_SUBTRACT);
             glBlendFuncSeparate(ONE, ONE, ONE, ONE);
             patch(0, 0, 1, 1);
+            if (distant_valid_ && target(distant_, 0)) {       // (the distant ones as well)
+                static constexpr float none[2] = {0, 0};
+                glViewport(0, 0, kDistantCells, kDistantCells);
+                glUniform4f(u(fill_, "rect"), 0, 0, 1, 1);
+                glUniform2fv(u(fill_, "torus"), 1, none);
+                glDrawArraysInstanced(TRIANGLES, 0, 6, 4);
+            }
         }
+        follow_distant(eye);
     }
     // From one map into the other: `rect` of the target.
     auto copy = [&](GLuint from, bool to_wide, const float* to_torus, const float* from_torus, float x0, float z0, float x1, float z1) {
@@ -1666,7 +1976,10 @@ bool GroundMap::tracks(V3 eye, unsigned noise, double lying, double refill, bool
                 glUniform4fv(u(p, "shape"), n, shape);
             }
             glBlendEquationSeparate(MAX_OP, MAX_OP);
-            patch(p, unit(lo[0]), unit(lo[1]), unit(hi[0]), unit(hi[1]));
+            const float rect[4] = {unit(lo[0]), unit(lo[1]), unit(hi[0]), unit(hi[1])};
+            const int wide = std::max(int(std::ceil(rect[2] * 64)) - int(std::floor(rect[0] * 64)), 1), deep = std::max(int(std::ceil(rect[3] * 64)) - int(std::floor(rect[1] * 64)), 1);
+            glUniform4fv(u(p, "rect"), 1, rect), glUniform2fv(u(p, "torus"), 1, torus);
+            glDrawArraysInstanced(TRIANGLES, 0, 6, wide * deep * 4);
             if (own_) mark_pressed(lo, hi);
             ok = target(wide_tracks_, 0);
             if (ok) {
@@ -1966,6 +2279,9 @@ MapView GroundMap::view(V3 eye) const
     v.torus[0] = float(wrap(double(cx_), kCells) / kCells), v.torus[1] = float(wrap(double(cz_), kCells) / kCells);
     v.far_ground = far_valid_ ? far_ : 0;
     v.wide_tracks = wide_tracks_;
+    v.distant = distant_valid_ ? distant_ : 0;
+    v.distant_eye[0] = float((eye.x - double(cx_) * kCell) / kDistantSize + 0.5), v.distant_eye[1] = float((eye.z - double(cz_) * kCell) / kDistantSize + 0.5);
+    v.distant_torus[0] = float(wrap(double(cx_) * kCell, kDistantSize) / kDistantSize), v.distant_torus[1] = float(wrap(double(cz_) * kCell, kDistantSize) / kDistantSize);
     v.water = water_left_ > 0 ? water_[water_now_] : 0;
     v.wide_eye[0] = float((eye.x - double(cx_) * kCell) / kWideSize + 0.5), v.wide_eye[1] = float((eye.z - double(cz_) * kCell) / kWideSize + 0.5);
     v.wide_torus[0] = float(wrap(double(cx_) * kCell, kWideSize) / kWideSize), v.wide_torus[1] = float(wrap(double(cz_) * kCell, kWideSize) / kWideSize);
@@ -2024,13 +2340,38 @@ void GroundMap::read_tracks(double dt)
     tracks_cx_ = cx_, tracks_cz_ = cz_;
 }
 
-Movers::State Movers::state(const MeshDraw& d) const
+void Movers::set_works(const MeshDraw& d, uint32_t part, bool works, bool thin)
+{
+    if (const auto it = meshes_.find(key(d)); it != meshes_.end())
+        for (Pose& p : it->second.now) if (!part || p.part == part) p.works = works, p.thin = thin;
+}
+
+void Movers::set_glides(const MeshDraw& d, uint32_t part, bool glides)
+{
+    if (const auto it = meshes_.find(key(d)); it != meshes_.end())
+        for (Pose& p : it->second.now) if (!part || p.part == part) p.glides = glides;
+}
+
+Movers::State Movers::state(const MeshDraw& d, const V3* at) const
 {
     State s;
     const auto it = meshes_.find(key(d));
     if (it == meshes_.end()) return s;
     const Mesh& m = it->second;
     s.speed = m.speed, s.spin = len(m.spin), s.rolled = len(m.rolled), s.mover = m.mover, s.roller = m.roller, s.rolling = m.rolling;
+    s.turns = m.spin, s.whirl = m.whirl, s.drags = m.drags, s.came = m.came;
+    if (!at) return s;
+    // (two of one make, each going or turning its own way, are nothing on the average. Asked for in the order they are drawn, mostly: the
+    // next one is looked at first)
+    const Pose* mine = nullptr;
+    double best = 2;
+    const size_t n = m.now.size();
+    for (size_t k = 0; k < n && best > 0.004; ++k) {
+        const Pose& p = m.now[(m.asked + 1 + k) % n];
+        const double away = std::max({std::fabs(p.at[0] + p.speed.x * since_ - at->x), std::fabs(p.at[1] + p.speed.y * since_ - at->y), std::fabs(p.at[2] + p.speed.z * since_ - at->z)});
+        if (away < best) best = away, mine = &p;
+    }
+    if (mine) m.asked = size_t(mine - m.now.data()), s.speed = mine->speed, s.whirl = mine->whirl, s.drags = mine->drags, s.part = mine->part;
     return s;
 }
 
@@ -2170,6 +2511,16 @@ void GroundMap::report(const std::vector<MeshDraw>& draws, V3 offset, V3 eye, Tr
     }
 }
 
+double GroundMap::pressed(V3 at) const
+{
+    std::lock_guard guard(lock_);
+    if (coarse_tracks_.empty()) return 0;
+    const double cell = kSize / kSmall;
+    const int x = int(std::floor((at.x - double(coarse_tracks_cx_) * kCell + kSize * 0.5) / cell));
+    const int z = int(std::floor((at.z - double(coarse_tracks_cz_) * kCell + kSize * 0.5) / cell));
+    return x >= 0 && z >= 0 && x < kSmall && z < kSmall ? coarse_tracks_[size_t(z) * kSmall + size_t(x)] / 255.0 : 0;
+}
+
 bool GroundMap::cleared(V3 at) const
 {
     std::lock_guard guard(lock_);
@@ -2179,6 +2530,29 @@ bool GroundMap::cleared(V3 at) const
     const int z = int(std::floor((at.z - double(coarse_tracks_cz_) * kCell + kSize * 0.5) / cell));
     // (wheels leave 0.6 at most, feet 0.42: that is packed snow, and sounds like it)
     return x >= 0 && z >= 0 && x < kSmall && z < kSmall && coarse_tracks_[size_t(z) * kSmall + x] > 0.74 * 255;
+}
+
+bool GroundMap::lane(V3 at) const
+{
+    std::lock_guard guard(lock_);
+    if (coarse_tracks_.empty()) return false;
+    const double cell = kSize / kSmall;
+    const int x = int(std::floor((at.x - double(coarse_tracks_cx_) * kCell + kSize * 0.5) / cell));
+    const int z = int(std::floor((at.z - double(coarse_tracks_cz_) * kCell + kSize * 0.5) / cell));
+    return looks_clear(coarse_tracks_.data(), kSmall, x, z);
+}
+
+int GroundMap::snow_seen(V3 at) const
+{
+    {
+        std::lock_guard guard(lock_);
+        if (coarse_.empty()) return -1;
+        const double cell = kSize / kSmall, x = (at.x - double(coarse_cx_) * kCell + kSize * 0.5) / cell, z = (at.z - double(coarse_cz_) * kCell + kSize * 0.5) / cell;
+        if (!(x >= 0 && z >= 0 && x < kSmall && z < kSmall)) return -1;
+    }
+    double y = 0;
+    if (at.y < 0.3 || !height(at, y)) return 0; // (the sea; nothing stands there)
+    return at.y - y > -0.6 && at.y - y < 0.45 && !lane(at);
 }
 
 bool GroundMap::height(V3 at, double& y) const
@@ -2197,7 +2571,19 @@ bool GroundMap::height(V3 at, double& y) const
     if (x0 >= 0 && z0 >= 0 && x0 + 1 < kSmall && z0 + 1 < kSmall) {
         const double a = coarse_[size_t(z0) * kSmall + x0], b = coarse_[size_t(z0) * kSmall + x0 + 1], c = coarse_[size_t(z0 + 1) * kSmall + x0],
                      d = coarse_[size_t(z0 + 1) * kSmall + x0 + 1], u = fx - x0, v = fz - z0;
-        if (std::max({a, b, c, d}) - std::min({a, b, c, d}) < 0.4) y = (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
+        // (a slope goes on as it does here, to one side at least; a wall or a step doesn't)
+        const auto goes_on = [&](double rise, int dx, int dz) {
+            const double much = std::fabs(rise);
+            if (much < 0.4) return true;
+            const auto next = [&](int k) {
+                const int i = x0 + dx * k, j = z0 + dz * k;
+                if (i < 0 || j < 0 || i + dx >= kSmall || j + dz >= kSmall) return false;
+                return std::fabs(double(coarse_[size_t(j + dz) * kSmall + size_t(i + dx)]) - coarse_[size_t(j) * kSmall + size_t(i)] - rise) < 0.10 + 0.15 * much;
+            };
+            return much < 0.8 && (next(-1) || next(1));
+        };
+        const double most = std::max({a, b, c, d}) - std::min({a, b, c, d});
+        if (most < 0.4 || (most < 1.1 && std::fabs(a + d - b - c) < 0.15 && goes_on(b - a, 1, 0) && goes_on(c - a, 0, 1))) y = (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
     }
     return true;
 }
@@ -2231,6 +2617,15 @@ void set_wide_tracks(unsigned p, const MapView& v, int unit)
     glBindTexture(TEXTURE_2D, v.wide_tracks);
     glUniform1i(u(p, "wide_tracks"), unit);
     glUniform4f(u(p, "wide_at"), v.wide_eye[0], v.wide_eye[1], v.wide_torus[0], v.wide_torus[1]);
+}
+
+void set_distant_tracks(unsigned p, const MapView& v, int unit)
+{
+    glActiveTexture(TEXTURE0 + unit);
+    glBindTexture(TEXTURE_2D, v.distant);
+    glUniform1i(u(p, "distant_tracks"), unit);
+    glUniform1i(u(p, "use_distant"), v.distant ? 1 : 0);
+    glUniform4f(u(p, "distant_at"), v.distant_eye[0], v.distant_eye[1], v.distant_torus[0], v.distant_torus[1]);
 }
 
 void set_map(unsigned p, const MapView& v, int first, int far_unit)

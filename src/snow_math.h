@@ -57,6 +57,38 @@ inline V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 inline V3 operator*(V3 a, double s) { return {a.x * s, a.y * s, a.z * s}; }
 inline double dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 inline double len(V3 a) { return std::sqrt(dot(a, a)); }
+inline V3 cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+
+// How something drawn with a matrix (its first three columns, one after another) stands: three unit vectors at right angles that turn as
+// it does, however it is stretched, sheared, mirrored or flattened (parts edited by hand). `of`: which two of its columns they are made
+// from, the clearest; the same for the same thing in every frame. `flat`: 3 it has a body, or is a sheet; 1 only a line; 0 nothing.
+struct Axes {
+    V3 x{1, 0, 0}, y{0, 1, 0}, z{0, 0, 1};
+    int first = 0, second = 1, flat = 0;
+};
+inline Axes axes_of(const float* m)
+{
+    Axes a;
+    const V3 c[3] = {{m[0], m[1], m[2]}, {m[3], m[4], m[5]}, {m[6], m[7], m[8]}};
+    const double size[3] = {len(c[0]), len(c[1]), len(c[2])}, most = std::max({size[0], size[1], size[2]});
+    if (!(most > 1e-6) || !std::isfinite(most)) return a;
+    constexpr double kGone = 1.3e-3;       // (of the longest; what is edited has whole numbers in it, nothing comes near this)
+    while (a.first < 2 && size[a.first] < kGone * most) ++a.first;
+    a.x = c[a.first] * (1 / size[a.first]);
+    a.flat = 1;
+    for (int k = 0; k < 3; ++k) {
+        if (k == a.first) continue;
+        const V3 off = c[k] - a.x * dot(c[k], a.x);
+        if (len(off) < kGone * most) continue;
+        a.second = k, a.y = off * (1 / len(off)), a.z = cross(a.x, a.y), a.flat = 3;
+        return a;
+    }
+    // (a line: which way round it is nobody can say; level, then)
+    const V3 side = cross({0, 1, 0}, a.x);
+    a.y = len(side) > 1e-3 ? side * (1 / len(side)) : V3{0, 0, 1};
+    a.y = a.y - a.x * dot(a.y, a.x), a.y = a.y * (1 / len(a.y)), a.z = cross(a.x, a.y);
+    return a;
+}
 
 inline double wrap(double x, double period)
 {
@@ -140,6 +172,45 @@ inline bool solve_eye(const double* vp, V3& eye)
     };
     eye = {col(0) / det, col(1) / det, col(2) / det};
     return std::isfinite(eye.x) && std::isfinite(eye.y) && std::isfinite(eye.z);
+}
+
+// The lines of sight of a perspective view-projection matrix, camera-relative: through the place (x, y) of the picture, -1..1,
+// goes out[0..2] * x + out[3..5] * y + out[6..8]. The one point where clip x, y and w are x, y and 1 (its depth isn't asked for).
+inline bool sight_lines_of(const double* vp, double (&out)[9])
+{
+    const int rows[3] = {0, 1, 3};
+    double a[3][3];
+    for (int i = 0; i < 3; ++i)
+        for (int c = 0; c < 3; ++c) a[i][c] = el(vp, rows[i], c);
+    const double det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+                       a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if (!(std::fabs(det) > 1e-20)) return false;
+    for (int i = 0; i < 3; ++i) { // column i of the inverse
+        const int p = (i + 1) % 3, q = (i + 2) % 3;
+        out[i * 3 + 0] = (a[p][1] * a[q][2] - a[p][2] * a[q][1]) / det;
+        out[i * 3 + 1] = (a[p][2] * a[q][0] - a[p][0] * a[q][2]) / det;
+        out[i * 3 + 2] = (a[p][0] * a[q][1] - a[p][1] * a[q][0]) / det;
+    }
+    return true;
+}
+
+// The renderer's space lies a whole number of kilometres beside the world, the camera within 500 m of its middle on every axis: on the
+// way it jumps by one now and then. offset: as it was in the last frame; cam_g: the camera now, in that space; before: where it was in
+// the world. The offset of this frame, when the camera would else have jumped by kilometres and with it hardly moved.
+inline V3 offset_now(V3 offset, V3 cam_g, V3 before)
+{
+    constexpr double kGrid = 1000;
+    const V3 jumped = cam_g - offset - before;
+    const V3 by = {std::round(jumped.x / kGrid) * kGrid, std::round(jumped.y / kGrid) * kGrid, std::round(jumped.z / kGrid) * kGrid};
+    if (len(by) == 0 || !(len(jumped - by) < 60)) return offset;
+    return offset + by;
+}
+
+// An offset that is whole kilometres but for rounding, without the rounding.
+inline V3 whole_offset(V3 offset)
+{
+    const V3 whole = {std::round(offset.x / 1000) * 1000, std::round(offset.y / 1000) * 1000, std::round(offset.z / 1000) * 1000};
+    return len(offset - whole) < 0.1 ? whole : offset;
 }
 
 // A world matrix that is a plain translation: true with the translation, false for anything else.

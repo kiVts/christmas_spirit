@@ -132,4 +132,25 @@ inline bool apply(const uint8_t* data, size_t size, uint8_t* tile, uint8_t since
     return true;
 }
 
+// A tile as the wide map holds it (11.2 cm cells, only how far pressed): the mean of the pressed values of the sharp cells whose
+// centres fall in each of its cells. All that is seen of a tile more than 36 m away.
+constexpr int kWideCells = 80; // a side
+constexpr size_t kWideBytes = size_t(kWideCells) * kWideCells;
+inline void wide_of(const uint8_t* cells, uint8_t* wide)
+{
+    // (cell i begins at the first sharp cell whose centre is past i * 3.2)
+    static const auto first = [] {
+        struct { int at[kWideCells + 1]; } f{};
+        for (int i = 0; i <= kWideCells; ++i) f.at[i] = (i * 32 - 5 + 9) / 10;
+        return f;
+    }();
+    for (int j = 0; j < kWideCells; ++j)
+        for (int i = 0; i < kWideCells; ++i) {
+            unsigned sum = 0, n = 0;
+            for (int b = first.at[j]; b < first.at[j + 1]; ++b)
+                for (int a = first.at[i]; a < first.at[i + 1]; ++a) sum += cells[2 * (size_t(b) * kTile + size_t(a))], ++n;
+            wide[j * kWideCells + i] = uint8_t(n ? (sum + n / 2) / n : 0);
+        }
+}
+
 } // namespace xmas::share

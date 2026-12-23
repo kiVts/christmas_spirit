@@ -22,7 +22,7 @@ constexpr GLenum TEXTURE_2D = 0x0DE1, TEXTURE0 = 0x84C0, FRAMEBUFFER = 0x8D40, D
                  READ_FRAMEBUFFER = 0x8CA8, COLOR_ATTACHMENT0 = 0x8CE0, FRAMEBUFFER_COMPLETE = 0x8CD5,
                  VERTEX_SHADER = 0x8B31, FRAGMENT_SHADER = 0x8B30, COMPILE_STATUS = 0x8B81, SHADER_TYPE = 0x8B4F, SHADER_SOURCE_LENGTH = 0x8B88, LINK_STATUS = 0x8B82,
                  TRIANGLES = 0x0004, BLEND = 0x0BE2, DEPTH_TEST = 0x0B71, CULL_FACE = 0x0B44, SCISSOR_TEST = 0x0C11,
-                 STENCIL_TEST = 0x0B90, FRAMEBUFFER_SRGB = 0x8DB9, ONE = 1, ZERO = 0, ONE_MINUS_SRC_ALPHA = 0x0303, CONSTANT_ALPHA = 0x8003,
+                 STENCIL_TEST = 0x0B90, FRAMEBUFFER_SRGB = 0x8DB9, ONE = 1, ZERO = 0, SRC_COLOR = 0x0300, ONE_MINUS_SRC_ALPHA = 0x0303, CONSTANT_ALPHA = 0x8003,
                  FUNC_ADD = 0x8006, CURRENT_PROGRAM = 0x8B8D, VIEWPORT = 0x0BA2, TEXTURE_BINDING_2D = 0x8069,
                  ACTIVE_TEXTURE = 0x84E0, TEXTURE_WIDTH = 0x1000, TEXTURE_HEIGHT = 0x1001, RGBA16F = 0x881A, RGBA32F = 0x8814,
                  RGBA = 0x1908, FLOAT_TYPE = 0x1406, DEPTH_COMPONENT32F = 0x8CAC, DEPTH_COMPONENT = 0x1902,
@@ -40,7 +40,7 @@ constexpr GLenum TEXTURE_2D = 0x0DE1, TEXTURE0 = 0x84C0, FRAMEBUFFER = 0x8D40, D
                  REPEAT = 0x2901, LINEAR_MIPMAP_LINEAR = 0x2703, ARRAY_BUFFER = 0x8892,
                  ELEMENT_ARRAY_BUFFER = 0x8893, ARRAY_BUFFER_BINDING = 0x8894, PIXEL_PACK_BUFFER = 0x88EB,
                  PIXEL_PACK_BUFFER_BINDING = 0x88ED, STREAM_READ = 0x88E1, MAP_READ_BIT = 0x0001, UNSIGNED_SHORT = 0x1403,
-                 LESS = 0x0201, DEPTH_FUNC = 0x0B74, SCISSOR_BOX = 0x0C10, DEPTH_CLAMP = 0x864F, DEPTH_CLEAR_VALUE = 0x0B73, MAX_OP = 0x8008,
+                 LESS = 0x0201, DEPTH_FUNC = 0x0B74, SCISSOR_BOX = 0x0C10, DEPTH_CLAMP = 0x864F, CLIP_DISTANCE0 = 0x3000, DEPTH_CLEAR_VALUE = 0x0B73, MAX_OP = 0x8008,
                  FUNC_REVERSE_SUBTRACT = 0x800B, COLOR = 0x1800, DEPTH = 0x1801, R8 = 0x8229, RG16 = 0x822C, RGBA16 = 0x805B,
                  SYNC_GPU_COMMANDS_COMPLETE = 0x9117, ALREADY_SIGNALED = 0x911A, CONDITION_SATISFIED = 0x911C,
                  PACK_ALIGNMENT = 0x0D05, PACK_ROW_LENGTH = 0x0D02, PIXEL_UNPACK_BUFFER = 0x88EC,
@@ -78,6 +78,7 @@ constexpr GLenum TEXTURE_2D = 0x0DE1, TEXTURE0 = 0x84C0, FRAMEBUFFER = 0x8D40, D
     X(void, glEnable, GLenum)                                                                                       \
     X(void, glDisable, GLenum)                                                                                      \
     X(void, glDepthMask, GLboolean)                                                                                 \
+    X(void, glPolygonMode, GLenum, GLenum)                                                                          \
     X(void, glColorMask, GLboolean, GLboolean, GLboolean, GLboolean)                                                \
     X(void, glBlendFuncSeparate, GLenum, GLenum, GLenum, GLenum)                                                    \
     X(void, glBlendEquationSeparate, GLenum, GLenum)                                                                \
@@ -144,6 +145,7 @@ constexpr GLenum TEXTURE_2D = 0x0DE1, TEXTURE0 = 0x84C0, FRAMEBUFFER = 0x8D40, D
     X(void, glVertexAttribPointer, GLuint, GLint, GLenum, GLboolean, GLsizei, const void*)                          \
     X(void, glEnableVertexAttribArray, GLuint)                                                                      \
     X(void, glDrawElements, GLenum, GLsizei, GLenum, const void*)                                                   \
+    X(void, glDrawElementsInstanced, GLenum, GLsizei, GLenum, const void*, GLsizei)                                 \
     X(void, glDepthFunc, GLenum)                                                                                    \
     X(void, glClearBufferfv, GLenum, GLint, const GLfloat*)
 
@@ -160,7 +162,7 @@ inline glCopyImageSubData_t glCopyImageSubData = nullptr;
 // GL 4.5 or its extensions, optional (null without them): a texture that is drawn to may be read, each pixel by itself.
 using glTextureBarrier_t = void(WINAPI*)();
 inline glTextureBarrier_t glTextureBarrier = nullptr;
-constexpr GLenum UNSIGNED_INT = 0x1405, TEXTURE_INTERNAL_FORMAT = 0x1003, DEPTH_STENCIL = 0x84F9,
+constexpr GLenum UNSIGNED_INT = 0x1405, STATIC_DRAW = 0x88E4, TEXTURE_INTERNAL_FORMAT = 0x1003, DEPTH_STENCIL = 0x84F9,
                  UNSIGNED_INT_24_8 = 0x84FA, FLOAT_32_UNSIGNED_INT_24_8_REV = 0x8DAD, DEPTH24_STENCIL8 = 0x88F0, DEPTH32F_STENCIL8 = 0x8CAD;
 
 // Where a uniform is. Names are literals: each is asked for once, the driver is slow to answer.

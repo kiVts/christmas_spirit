@@ -1,7 +1,6 @@
 // Christmas Spirit: the snow's shaders (GLSL 3.30, the game's own version).
 //
-// Near flakes (kFlakeVertex / kFlakeFragment): one instance per flake, six vertices (two triangles) each, no vertex
-// buffer. Everything about a flake comes from a hash of its index and shell. Positions are relative to the camera
+// Near flakes (kFlakeVertex / kFlakeFragment): four vertices (two triangles) per flake, no vertex buffer. Everything about a flake comes from a hash of its index and shell. Positions are relative to the camera
 // (metres, graphics-space axes): clip = c0 + vp3 * rel, where c0 = view_proj * (camera, 1), which keeps full float
 // precision however far the camera is from the world origin.
 //
@@ -154,7 +153,8 @@ out float view_z;
 flat out vec4 shape;          // crystal amount, edge softness (uv units), streak half-length (uv units),
                               // shape variant + seed (integer part: which crystal type; fraction: its own seed)
 
-const vec2 corners[6] = vec2[6](vec2(-1, -1), vec2(1, -1), vec2(1, 1), vec2(-1, -1), vec2(1, 1), vec2(-1, 1));
+uniform int first;            // flake of vertex 0
+const vec2 corners[4] = vec2[4](vec2(-1, -1), vec2(1, -1), vec2(1, 1), vec2(-1, 1));
 
 void cull() {
     gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
@@ -162,7 +162,7 @@ void cull() {
 }
 
 void main() {
-    uint id = uint(gl_InstanceID);
+    uint id = uint(first + (gl_VertexID >> 2));
     uint sh = uint(shell);
     vec4 h1 = rnd(uvec4(id, sh, 0x5eedu, 17u));
     vec4 h2 = rnd(uvec4(id, sh, 0xf1a4u, 91u));
@@ -185,9 +185,6 @@ void main() {
     vec4 clip = c0 + vp3 * vec4(rel, 0.0);
     if (clip.w < 0.08) { cull(); return; }
 
-    // Under a roof (see roof_covered).
-    if (roof_covered(rel)) { cull(); return; }
-
     // Size on screen. Most flakes are small, a few are big clumps.
     float diameter = mix(size_range.x, size_range.y, pow(h2.w, 2.6)) * size_boost;
     float r_px = 0.5 * diameter * proj_scale.y * viewport.y * 0.5 / clip.w;
@@ -198,13 +195,16 @@ void main() {
     r *= 1.0 + defocus * 0.6;
     coverage /= 1.0 + defocus * 1.8;
 
+    // Beside the picture (its corners and the longest streak too), or under a roof (see roof_covered).
+    vec2 ndc = clip.xy / clip.w;
+    if (any(greaterThan(abs(ndc), 1.0 + (r * 1.5 + 26.0) * 2.0 / viewport)) || roof_covered(rel)) { cull(); return; }
+
     // Spin and tumble: the flake turns in view and its face swings toward and away from the viewer.
     float rot = spin(mix(-36.0, 36.0, h3.w) * flutter, clock, h2.x);
     float face = abs(cos(spin(mix(18.0, 80.0, h3.y), clock, h1.z)));
     float squash = mix(0.38, 1.0, face);
 
     // Motion streak: where the flake was streak_time ago, relative to the camera.
-    vec2 ndc = clip.xy / clip.w;
     vec2 streak = vec2(0.0);
     if (streak_time > 0.0) {
         vec4 prev = c0 + vp3 * vec4(rel - rel_vel[cls] * streak_time, 0.0);
@@ -214,7 +214,7 @@ void main() {
     }
     float streak_len = length(streak);
 
-    vec2 corner = corners[gl_VertexID];
+    vec2 corner = corners[gl_VertexID & 3];
     vec2 offset_px;
     float half_len = 0.0;
     if (streak_len > r * 2.5) {
@@ -390,35 +390,21 @@ void main() {
     gl_Position = vec4(ndc, 0.0, 1.0);
 })";
 
-constexpr const char* kHazeFragment = "#version 330 core\n" XMAS_COMMON XMAS_DISTANCE R"(
-in vec2 ndc;
-out vec4 out_color;
-uniform sampler2D scene_depth;
-uniform mat4 inv_a;          // clip -> camera-relative point (homogeneous)
-uniform vec3 row3;           // view depth of a camera-relative point: dot(row3, p)
-uniform float haze_k;        // haze extinction per metre
+// The haze's part of a full-screen pass. In front of it: XMAS_COMMON, XMAS_DISTANCE. Vertex shader: kSkyVertex, which works out once
+// what is the same all over the picture.
+#define XMAS_HAZE R"(
+flat in float indoor;         // how far the camera is under a roof
+uniform float haze_k;         // haze extinction per metre; 0: no haze
 uniform float haze_max;
-uniform float log_depth_far; // the far plane (metres): depth there is the sky
 
-// The veil heavy snow puts over everything past the first few metres.
-void main() {
-    vec4 pn = inv_a * vec4(ndc, -1.0, 1.0);
-    vec4 pf = inv_a * vec4(ndc, 1.0, 1.0);
-    vec3 dir = normalize(pf.xyz / pf.w - pn.xyz / pn.w);
-    float scene_dist = distance_along(texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0).r, dir, dot(row3, dir));
+// The veil heavy snow puts over everything past the first few metres: how much of it covers what is seen `scene_dist` away.
+float haze_at(vec3 dir, float scene_dist) {
     float hz = haze_max * (1.0 - exp2(-1.4427 * haze_k * max(scene_dist - 12.0, 0.0)));
-    if (hz <= 0.0005) discard;
+    if (hz <= 0.0005) return 0.0;
     // The haze is in the outdoor air. Outdoors it covers everything past the first few metres. From under a roof (or
     // in a vehicle) only the stretch of each line of sight that runs under open sky counts: the roof map is sampled at
     // points in the air along the line (never on a surface, which flickers in stripes on walls under a roof edge), with
-    // a per-pixel jitter so the steps don't show as bands. How far the camera is "inside" comes from five points
-    // around it, so walking through a doorway blends the two.
-    float indoor = 0.0;
-    indoor += roof_covered(vec3(0.0, 0.3, 0.0)) ? 0.2 : 0.0;
-    indoor += roof_covered(vec3(1.5, 0.3, 0.0)) ? 0.2 : 0.0;
-    indoor += roof_covered(vec3(-1.5, 0.3, 0.0)) ? 0.2 : 0.0;
-    indoor += roof_covered(vec3(0.0, 0.3, 1.5)) ? 0.2 : 0.0;
-    indoor += roof_covered(vec3(0.0, 0.3, -1.5)) ? 0.2 : 0.0;
+    // a per-pixel jitter so the steps don't show as bands.
     if (indoor > 0.0) {
         // March the line of sight through the roof map until it reaches open air; from there on it counts as outdoors
         // (a line leaving through a door doesn't go back under a roof). Only samples inside the map count: past its
@@ -442,9 +428,46 @@ void main() {
         float hz_in = haze_max * (1.0 - exp2(-1.4427 * haze_k * max(outdoor - 4.0, 0.0)));
         hz = mix(hz, hz_in, indoor);
     }
-    if (hz <= 0.0005) discard;
-    vec3 haze_col = mix(fog_color(dir), albedo * (light_ambient + light_moon + light_sun * 0.85), 0.4);
-    out_color = vec4(haze_col * hz, hz);
+    return hz <= 0.0005 ? 0.0 : hz;
+}
+vec3 haze_color(vec3 dir) { return mix(fog_color(dir), albedo * (light_ambient + light_moon + light_sun * 0.85), 0.4); }
+)"
+
+// A full-screen triangle with the line of sight through each place (not of unit length: it runs straight across the picture).
+constexpr const char* kSkyVertex = "#version 330 core\n" XMAS_COMMON R"(
+out vec2 ndc;
+out vec3 ray;
+flat out float indoor;
+uniform vec3 rays[3];        // see Frame
+uniform float haze_k;
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    ndc = p * 2.0 - 1.0;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    ray = rays[0] * ndc.x + rays[1] * ndc.y + rays[2];
+    // How far the camera is "inside" comes from five points around it, so walking through a doorway blends the two.
+    indoor = 0.0;
+    if (haze_k > 0.0) {
+        indoor += roof_covered(vec3(0.0, 0.3, 0.0)) ? 0.2 : 0.0;
+        indoor += roof_covered(vec3(1.5, 0.3, 0.0)) ? 0.2 : 0.0;
+        indoor += roof_covered(vec3(-1.5, 0.3, 0.0)) ? 0.2 : 0.0;
+        indoor += roof_covered(vec3(0.0, 0.3, 1.5)) ? 0.2 : 0.0;
+        indoor += roof_covered(vec3(0.0, 0.3, -1.5)) ? 0.2 : 0.0;
+    }
+}
+)";
+
+// The haze alone (where the air's pass, which draws it too, doesn't run).
+constexpr const char* kHazeFragment = "#version 330 core\n" XMAS_COMMON XMAS_DISTANCE XMAS_HAZE R"(
+in vec3 ray;
+out vec4 out_color;
+uniform sampler2D scene_depth;
+uniform vec3 row3;           // view depth of a camera-relative point: dot(row3, p)
+void main() {
+    vec3 dir = normalize(ray);
+    float hz = haze_at(dir, distance_along(texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0).r, dir, dot(row3, dir)));
+    if (hz <= 0.0) discard;
+    out_color = vec4(haze_color(dir) * hz, hz);
 }
 )";
 

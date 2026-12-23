@@ -19,5 +19,8 @@ swml_add_mod(christmas_spirit SOURCES
   src/snow_ground.cpp
   src/snow_share_link.cpp
   src/snow_melt.cpp
+  src/snow_spray.cpp
+  src/snow_pile_view.cpp
+  src/snow_aurora.cpp
 )
 target_include_directories(christmas_spirit PRIVATE src)

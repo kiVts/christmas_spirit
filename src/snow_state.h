@@ -6,7 +6,7 @@ namespace xmas {
 
 class SavedState {
 public:
-    static constexpr int kUnits = 12;
+    static constexpr int kUnits = 13;
     SavedState()
     {
         using namespace gl;

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace xmas::share {
@@ -51,6 +52,16 @@ inline size_t snow_of(const std::vector<uint8_t>& file, float& lying)
     return 8;
 }
 
+// A big store is in several files (Store's parts): the first has the plain name and the lying snow that counts.
+// `one` with the number in it: "tracks-1.bin" -> "tracks-1.p07.bin".
+inline std::wstring part_name(const std::wstring& one, uint32_t part)
+{
+    if (!part) return one;
+    const size_t dot = one.rfind(L'.');
+    const std::wstring number{L'.', L'p', wchar_t(L'0' + part / 10), wchar_t(L'0' + part % 10)};
+    return dot == std::wstring::npos ? one + number : one.substr(0, dot) + number + one.substr(dot);
+}
+
 // When to write: what isn't in the file yet, once a minute; every five minutes when only snow fell into the tracks. A write
 // that failed counts for nothing: the next one comes a minute later.
 class Saving {
@@ -58,19 +69,32 @@ public:
     static constexpr uint64_t kEveryMs = 60000, kFilledMs = 300000;
     void start(uint64_t now_ms) { tried_ms_ = now_ms; }
     // The file has just this (taken from it at the start).
-    void holds(const Store& s, float lying) { file_ = mark(s, lying); }
+    void holds(const Store& s, float lying) { file_ = mark(s, lying); } // (parts it filled anew while reading are still to be written)
     // at_once: something big happened (everything melted): not only a minute after the last write.
     bool due(const Store& s, float lying, uint64_t now_ms, bool at_once = false) const
     {
         const Mark m = mark(s, lying);
-        if (writing_ || m == file_ || (!m.count && !m.lies && !file_.count && !file_.lies)) return false; // (nothing, and nothing in the file)
-        const bool only_snow = m.newest == file_.newest && m.count == file_.count && m.lies == file_.lies;
+        const bool parts = parts_due(s) != 1;
+        if (writing_ || (m == file_ && !parts) || (!m.count && !m.lies && !file_.count && !file_.lies && !parts)) return false; // (nothing, and nothing in the file)
+        const bool only_snow = !parts && m.newest == file_.newest && m.count == file_.count && m.lies == file_.lies;
         return at_once || now_ms - tried_ms_ >= (only_snow ? kFilledMs : kEveryMs);
     }
-    void writing(const Store& s, float lying, uint64_t now_ms) { writing_ = true, written_ = mark(s, lying), tried_ms_ = now_ms; }
+    // The parts whose files don't have what the store has (a bit for each). The first always: it has the snow. It is written last,
+    // so that what moved out of it (a file from before there were parts) is never only in memory.
+    uint32_t parts_due(const Store& s) const
+    {
+        uint32_t which = 1;
+        for (uint32_t p = 1; p < kParts; ++p) which |= uint32_t(s.changes(p) != file_parts_[p]) << p;
+        return which;
+    }
+    void writing(const Store& s, float lying, uint64_t now_ms)
+    {
+        writing_ = true, written_ = mark(s, lying), tried_ms_ = now_ms;
+        for (uint32_t p = 0; p < kParts; ++p) written_parts_[p] = s.changes(p);
+    }
     void done(bool ok)
     {
-        if (writing_ && ok) file_ = written_;
+        if (writing_ && ok) file_ = written_, file_parts_ = written_parts_;
         writing_ = false;
     }
 
@@ -83,6 +107,7 @@ private:
     };
     static Mark mark(const Store& s, float lying) { return {s.newest(), uint32_t(std::ceil(lying * 10)), s.count(), s.filled()}; }
     Mark file_, written_; // what the file has, and what is being written
+    std::array<uint64_t, kParts> file_parts_{}, written_parts_{}; // ... of each part: Store::changes()
     bool writing_ = false;
     uint64_t tried_ms_ = 0;
 };

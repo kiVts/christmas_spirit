@@ -25,6 +25,10 @@ struct Frame {
     float c0[4] = {};
     float vp3[16] = {};
     float inv_a[16] = {};          // inverse of [vp3 | c0]
+    // The line of sight through a place in the picture (-1..1): rays[0..2] * x + rays[3..5] * y + rays[6..8], one long forward.
+    // Worked out here in double: a point on the far plane is a division by next to nothing (the game sees from millimetres to
+    // 20 km), and in single precision each corner of the picture gets another length from it: what lies between them bends.
+    float rays[9] = {};
     float row3[3] = {};
     float proj_scale[2] = {1, 1};
     // the game's roof map (0: none)
@@ -46,6 +50,8 @@ struct Frame {
     int lamp_count = 0;
 };
 void set_lamps(unsigned program, const Frame& frame); // the lamps' uniforms, program current
+struct Look;
+bool set_haze(unsigned program, const Frame& frame, const Look& look); // the haze (XMAS_HAZE), program current; false: there is none
 void set_distance(unsigned program, const Frame& frame); // how the depth is read (XMAS_DISTANCE), program current
 
 // The player's settings (settings.ini [snow]).
@@ -69,7 +75,8 @@ struct Look {
     float glitter = 1;      // settled snow glitters
     float tracks = 1;       // tires, feet and dragged things leave tracks
     float depth = 1;        // mounds and tracks look deep
-    float see = 0.14f;     // roads and other dark ground show through the snow this much
+    float see = 0.33f;     // roads and other dark ground show through the snow this much more
+    float thin = 0.19f;    // ... and any ground this much
     float refill = 120;     // minutes the heaviest snow takes to fill a track; 0: never
     float steps = 1;        // volume of steps in snow
     float cover = 12;       // minutes the heaviest snowfall takes to cover everything
@@ -97,7 +104,7 @@ public:
 
 private:
     Log log_;
-    unsigned flake_ = 0, far_ = 0, haze_ = 0, vao_ = 0, fb_ = 0, attached_ = 0;
+    unsigned flake_ = 0, far_ = 0, haze_ = 0, vao_ = 0, corners_ = 0, fb_ = 0, attached_ = 0;
     unsigned queries_[4] = {};
     int query_frame_ = 0;
     float gpu_ms_ = 0;

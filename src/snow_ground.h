@@ -33,6 +33,7 @@ namespace xmas {
 struct MeshDraw {
     unsigned vertices = 0, indices = 0; // buffers
     int first = 0, count = 0;
+    int total = 0;                      // indices of the whole mesh (0: not known)
     float world[16] = {};               // into graphics space
 };
 
@@ -43,16 +44,39 @@ public:
     enum Kind : char { stands, moves, rolls };
     // offset: graphics space minus the world. Fills `kind` (one per draw); true when the set of movers grew.
     struct Way {                  // since the frame before
-        V3 moved;
+        V3 moved, turned;         // (turned: about this axis, so many radians)
         bool scrapes = false;     // slides over the ground: moves and doesn't roll
+        bool glides = false;      // a board, a ski, a sled: it packs the snow under it as a wheel does, it doesn't clear it
+        bool works = false;       // a blade with snow before it: it trembles and hops, and clears all the same
+        bool thin = false;        // ... a sheet: seen from above it has next to no area, its edges are drawn as well
     };
     bool sort(const std::vector<MeshDraw>& draws, V3 offset, double dt, std::vector<char>& kind, std::vector<Way>* ways = nullptr);
     bool is_mover(const MeshDraw& d) const;
     size_t count() const { return movers_; }
     // Whether a vertex buffer belongs to something that moves (or has moved): a vehicle's, wherever it is drawn.
     bool moves_with(unsigned vertices) const { return moving_.count(vertices) != 0; }
-    struct State { V3 speed; double spin = 0, rolled = 0; bool mover = false, roller = false, rolling = false; };
-    State state(const MeshDraw& d) const;
+    // The game itself says where it was a tick ago and where it is now, for all it draws, however far away: what isn't in the same
+    // place moves, from its first frame on (a ship's far end, that this map never sees, included).
+    struct Name {
+        unsigned vertices = 0, indices = 0;
+        int total = 0;
+        uint64_t key() const { return (uint64_t(vertices) << 32 | indices) ^ uint64_t(uint32_t(total)) * 0x9e3779b97f4a7c15ull; }
+    };
+    static float elsewhere(const float* before, const float* now); // (4 x 4 each) how far it went, metres; 0: nowhere
+    void told(const Name& mesh, float far_); // it moves
+    bool known(const Name& mesh);       // it has moved (asked for all that is drawn: what isn't for long is forgotten)
+    size_t told_count() const { return told_.size(); }
+    bool believes() const { return astray_told_ < kMostAstray; } // (else what the game said didn't hold: only what is seen counts)
+    void forget() { *this = Movers{}; }
+    // turns: about which axis it rolls and how fast (world; radians a second); whirl: the same about an upright axis, + or -.
+    // part: a number of its own for each thing drawn, for as long as it is (0: none); came: goes up when nothing of this mesh was drawn for a
+    // moment (its buffers' names may be another mesh's since).
+    struct State { V3 speed, turns; double spin = 0, rolled = 0, whirl = 0; bool mover = false, roller = false, rolling = false, drags = false; uint32_t part = 0; uint64_t came = 0; };
+    State state(const MeshDraw& d, const V3* at = nullptr) const; // at: where it is in the world (of several alike, that one's own speed, whirl and number)
+    // Told by whoever looks at shapes (snow_gather.h). part: State::part; 0: all of this mesh.
+    void set_glides(const MeshDraw& d, uint32_t part, bool glides);
+    void set_works(const MeshDraw& d, uint32_t part, bool works, bool thin = false);
+    void later(double dt) { since_ += dt; } // a frame in which sort() isn't asked
     int take_shifts() { return std::exchange(shifts_, 0); }
     // For the log: what has just been told to be a wheel or something that scrapes.
     struct Change { unsigned mesh; size_t count; V3 at; double speed, spin, rolled, dragged; const char* to; };
@@ -62,6 +86,15 @@ private:
     struct Pose {
         double at[3];
         float turn[9];
+        double whirl = 0;         // how fast it goes round about an upright axis, smoothed: radians a second, + or -
+        // Its own, whatever others of its mesh do: a second plow of the same make, the same block as a side plate or on the roof.
+        uint32_t part = 0;
+        V3 way, speed;            // since the last frame; smoothed
+        double dragged = 0;       // metres along the ground since it last turned noticeably
+        V3 tilted;                // its turns since then, also those too slow to be rolling
+        bool drags = false;       // goes along without turning: a shovel, a blade, a hull
+        bool glides = false, works = false, thin = false; // see Way
+        mutable bool taken = false; // (it is one of this frame's already)
     };
     static constexpr size_t kInstances = 256;
     struct Mesh {
@@ -74,13 +107,17 @@ private:
         int moves = 0;            // frames in which it moved, less those in which it didn't
         V3 way, turned;           // since the last frame, the average of them
         V3 speed, spin, rolled;   // smoothed; turns added up, as an axis
+        double whirled = 0, whirl = 0; // about an upright axis since the last frame; smoothed, a second
         double slid = 0;          // metres a wheel went without turning
-        double dragged = 0;       // metres along the ground since it last turned noticeably
-        V3 tilted;                // its turns since then, also those too slow to be rolling
-        bool drags = false;       // goes along without turning: a shovel, a blade, a hull
+        double dragged = 0;       // the most any of them has
+        bool drags = false;       // one of them does: a new one is taken for the same
+        uint64_t came = 0;        // the frame it came into sight in, after one without it
+        mutable size_t asked = 0; // (where state() found the last one)
         bool rolling = false;     // just now
         bool stepped = false, drifted = false, watched = false;
         bool mover = false, roller = false;
+        bool by_word = false, said_far = false; // a mover because the game said so; said to have gone some way just now
+        int stood = 0;            // frames in which it was said to go some way and was where it had been
     };
     std::vector<Mesh*> seen_;
     std::vector<Change> changes_;
@@ -88,7 +125,17 @@ private:
     static uint64_t key(const MeshDraw& d);
     std::unordered_map<uint64_t, Mesh> meshes_;
     std::unordered_set<unsigned> moving_; // vertex buffers
+    struct Told {
+        double drawn = 0, far_at = -1e9;  // when it was last drawn, and last went more than a little in a tick
+        unsigned vertices = 0;
+    };
+    std::unordered_map<uint64_t, Told> told_; // Name::key()
+    static constexpr int kMostAstray = 6;
+    int astray_told_ = 0;                 // things said to move all the time that stood in one place
     uint64_t frame_ = 0;
+    uint32_t parts_ = 0;      // numbers given so far
+    double since_ = 0;        // seconds since sort()
+    std::vector<int> pose_of_; // by draw: which of its mesh's
     double clock_ = 0;        // seconds of frames so far
     size_t movers_ = 0;
     int shifts_ = 0;
@@ -109,6 +156,8 @@ struct MapView {
     unsigned ground = 0, movers = 0, tracks = 0, lay = 0, far_ground = 0, wide_tracks = 0; // textures; 0: not there
     unsigned water = 0;      // water on the ground, laid out as the tracks: depth, melted, wet, warmth
     float wide_eye[2] = {}, wide_torus[2] = {}; // as eye and torus, in the wide tracks
+    unsigned distant = 0;    // the distant tracks; 0: not there
+    float distant_eye[2] = {}, distant_torus[2] = {};
     float far_eye[2] = {};   // the camera's place in the far map, 0..1
     float far_top = 0;       // height above the camera of its depth 0
     float lay_at[3][2] = {};  // where the three patterns of the snow's depth start at the map's corner
@@ -157,6 +206,9 @@ public:
     static constexpr int kLayCells = 1024, kFarCells = 1024;
     static constexpr double kFarCell = 0.28, kFarSize = kFarCells * kFarCell;
     static constexpr double kWideCell = 0.112, kWideSize = kTrackCells * kWideCell;
+    // The distant tracks: what was cleared, as far as it is seen from a hill or from the air (some 860 m to each side).
+    static constexpr int kDistantCells = 4096;
+    static constexpr double kDistantSize = kDistantCells * kWideCell * kDistantOf;
 
     // One frame, in the middle of the game's drawing (every GL state is put back by the caller's SavedState).
     // lying: how much of its full depth the snow has, 0..1; refill: how fast tracks fill up, share per second; noise: a
@@ -179,6 +231,16 @@ public:
     void new_world(); // forgets everything, tracks far away too
     void melt();      // the tracks are gone, here and far away; what is a vehicle stays known
     bool moves_with(unsigned vertices) const { return movers_.moves_with(vertices); }
+    // For each mesh of the main view: what the game says of it (see Movers::Name). True: it is one that moves, or has moved.
+    bool vehicle(const Movers::Name& mesh, const float* before, const float* now)
+    {
+        if (movers_.believes() && before && now)
+            if (const float apart = Movers::elsewhere(before, now); apart > 0) return movers_.told(mesh, apart), true;
+        return movers_.moves_with(mesh.vertices) || movers_.known(mesh);
+    }
+    Movers::State state(const MeshDraw& d, const V3* at = nullptr) const { return movers_.state(d, at); }
+    void set_glides(const MeshDraw& d, uint32_t part, bool glides) { movers_.set_glides(d, part, glides); }
+    void set_works(const MeshDraw& d, uint32_t part, bool works, bool thin = false) { movers_.set_works(d, part, works, thin); }
     // A few times a second, right after frame(), with its draws and offset. Never waits: the heights are a moment old.
     void report(const std::vector<MeshDraw>& draws, V3 offset, V3 eye, TrackReport& out);
     struct Around { size_t meshes = 0, movers = 0, wheels = 0, scraping = 0; };
@@ -204,7 +266,14 @@ public:
     // Whether cells of `version` still have to go into the sharp or the wide tracks here (the tile is in reach of one and
     // what is there is another version, or the map moved over it since).
     bool wants_shared(int32_t x, int32_t z, uint32_t version) const;
-    void put_shared(int32_t x, int32_t z, const uint8_t* cells, uint32_t version);
+    void put_shared(int32_t x, int32_t z, const uint8_t* cells, uint32_t version) { put_shared(x, z, cells, nullptr, version); }
+    // The same for a tile's far form (snow_share.h wide_of()): only for the wide map, with versions of its own.
+    bool wants_wide(int32_t x, int32_t z, uint32_t version) const;
+    void put_wide(int32_t x, int32_t z, const uint8_t* wide, uint32_t version) { put_shared(x, z, nullptr, wide, version); }
+    // A tile's far form for the distant tracks: wanted where the wide ones don't reach (or soon won't). Changes with distant_epoch().
+    bool wants_distant(int32_t x, int32_t z, uint32_t version) const;
+    void put_distant(int32_t x, int32_t z, const uint8_t* wide, uint32_t version);
+    uint64_t distant_epoch() const { return distant_epoch_; }
     // This game's own cells (read back from its map) made the tile's version `after` from `before`: where a map held `before`
     // (or nothing, for 0), it holds `after` now; where it held another version, that one still has to go in.
     void shared_is(int32_t x, int32_t z, uint32_t before, uint32_t after);
@@ -212,7 +281,7 @@ public:
     void fill_by(uint64_t steps) { fill_due_ += double(steps); }
     uint64_t filled() const { return filled_; }
     // Sharp tiles within `radius` metres of `eye` (world), nearest first.
-    static void tiles_near(V3 eye, double radius, std::vector<std::pair<int32_t, int32_t>>& out);
+    static void tiles_near(V3 eye, double radius, std::vector<std::pair<int32_t, int32_t>>& out, bool square = false); // (square: as far to each side)
     void centre(long long& x, long long& z) const { x = cx_, z = cz_; } // of the sharp map, in its cells
     // Changes whenever a shared tile may have to go in again (a map moved, or forgot what it had): unchanged, and nothing
     // new came in, nothing new is wanted.
@@ -223,11 +292,15 @@ public:
     // Any thread: whether there is snow under someone's feet at this place (world; heights from the last second or so).
     bool open_ground(V3 at) const;
     bool height(V3 at, double& y) const; // of the ground there; false: not known
+    bool lane(V3 at) const;              // looks clear, though some may have fallen into it since
+    double pressed(V3 at) const;         // 0 untouched (or not known), about 0.6 a wheel's track, 1 cleared (from a fraction of a second ago)
     bool cleared(V3 at) const;           // plowed or scraped: next to no snow left there (from a fraction of a second ago)
+    int snow_seen(V3 at) const;          // where a tyre stands: 1 on snow, 0 not (looks clear, under a roof, on something over the ground), -1 too far away to know
     bool high_up(V3 eye) const { return known_ground_ && eye.y - ground_y_ > 30; } // over the last ground seen
     float land() const { return land_; } // share of the map with anything in it
 
 private:
+    void put_shared(int32_t x, int32_t z, const uint8_t* cells, const uint8_t* wide, uint32_t version);
     static constexpr double kQuickFrame = 1.0 / 70; // seconds: shorter frames take turns, see frame()
     bool step(const std::vector<MeshDraw>& draws, const std::vector<MeshDraw>& wide, V3 eye, V3 offset, unsigned noise, double lying, double dt, double refill, bool press);
     bool between(const std::vector<MeshDraw>& draws, const std::vector<MeshDraw>& wide, V3 eye, V3 offset, unsigned noise, double lying, double dt, double refill, bool press);
@@ -263,6 +336,8 @@ private:
     void forget_sharp(long long old_cx, long long old_cz, bool all);
     void forget_wide(long long x, long long z);
     void forget_shared();
+    void follow_distant(V3 eye);
+    void add_distant(const uint8_t* cells, int n, long long a, long long b); // n x n cells from (a, b) on, in its cells
     // Water and warmth: what was poured spreads, runs downhill, melts snow into the tracks as it goes, and dries.
     bool pour(double dt, double lying, double snowed, unsigned noise, const float (&torus)[2], double (&lo)[2], double (&hi)[2]);
     void pour_far(const std::vector<MeltSpot>& beyond, const float (&wide_torus)[2]);
@@ -320,6 +395,14 @@ private:
     long long tile_x_ = 0, tile_z_ = 0;
     bool tiles_valid_ = false;
     uint64_t filled_ = 0;             // in 1/255, since the start
+    // The distant tracks lie on the same tiles, more of them. What this game pressed comes into them out of the store, as it leaves the wide ones.
+    static constexpr int kDistantTile = TrackStore::kTile / kDistantOf, kDistantTiles = kDistantCells / kDistantTile;
+    unsigned distant_ = 0, distant_part_ = 0;
+    long long distant_x_ = 0, distant_z_ = 0; // the tile in its middle
+    bool distant_valid_ = false;
+    std::vector<std::pair<long long, long long>> distant_due_; // tiles to take from the store (the last first)
+    std::unordered_map<uint64_t, uint32_t> distant_put_;       // the version of each shared tile in it
+    uint64_t distant_epoch_ = 0;
     TrackStore store_;
     struct Kept {                     // on its way from the graphics card
         long long x, z;
@@ -377,7 +460,8 @@ private:
     std::unordered_map<uint64_t, LastRead> last_read_;    // what the last read of a tile found (the same again: not handed on)
     std::vector<unsigned> free_reads_;                    // buffers for reads, kept for the next ones
     std::unordered_map<uint64_t, uint32_t> sharp_put_, wide_put_; // the version of the shared cells each map holds
-    static constexpr int kShareWide = 80; // wide cells a shared tile spans (8.96 m / 11.2 cm)
+    std::unordered_map<uint64_t, uint32_t> form_put_; // ... and of the far form the wide one holds
+    static constexpr int kShareWide = share::kWideCells; // wide cells a shared tile spans (8.96 m / 11.2 cm)
     unsigned share_put_ = 0, share_tile_ = 0, share_wide_ = 0; // its program; a tile's cells; a tile's wide cells
     unsigned own_ = 0;  // the sharp tracks pressed here, as tracks_ (filled in as it, emptied where the map moves on): what is sent
     bool own_attached_ = false; // own_ is fb_'s second colour attachment now (target() takes it off)
@@ -447,6 +531,7 @@ float depth_in_the_open(vec2 m) {
 void set_map(unsigned program, const MapView& view, int first_unit, int far_unit); // three texture units and one; program current
 void set_water(unsigned program, const MapView& view, int unit);
 void set_wide_tracks(unsigned program, const MapView& view, int unit);
+void set_distant_tracks(unsigned program, const MapView& view, int unit);
 void set_depth(unsigned program, const MapView& view, unsigned noise, int noise_unit);
 
 } // namespace xmas

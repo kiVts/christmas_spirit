@@ -10,15 +10,30 @@
 // notices and asks again), stamp (host: the version a player's own put made, spare: the one before it; no payload: the
 // player has its own cells, so they never come back to it whole).
 // Anything that doesn't fit these rules is dropped and counted, never used.
+//
+// Since 0.3.2, between two sides that both say so (kPacks in the spare of hello and of snow; older ones ignore it):
+// Tracks travel packed (snow_share_pack.h), in as many parts as it takes (spare: part number << 16 | parts; one thing's
+// parts follow each other). The player only says where it is, and the host works out what it needs from what it got so far:
+// every tile out to kFarTiles in its far form (all that is seen of it there, a hundredth of the bytes), nearest first, and
+// the ones near in full.
+//   area (player: the tile it is in; version: how often it had to let go of tiles; spare: 1 << 16 | far tiles, near tiles),
+//   press (player: as put), whole (host: a tile), more (host: another player's press; the first four bytes: the tile's
+//   version before it), wide (host: a tile's far form), got (player: tiles, versions, that came whole; spare 1: far forms).
+// ... and between two that say kPiles: piled snow (snow_share_piles.h), heap, heaped, pile and ask.
 #pragma once
+#include "snow_share_pack.h"
+#include "snow_share_piles.h"
 #include "snow_share_store.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
+#include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace xmas::share {
@@ -26,7 +41,17 @@ namespace xmas::share {
 constexpr uint8_t kWire = 1;
 constexpr uint64_t kSettleMs = 60000; // tiles snowed full are looked for this often, on both sides
 constexpr size_t kHeader = 32, kPayload = 864; // within the SDK's 896-byte messages
-enum class Kind : uint8_t { hello = 1, snow = 2, put = 3, want = 4, tile = 5, cells = 6, stamp = 7 };
+enum class Kind : uint8_t { hello = 1, snow = 2, put = 3, want = 4, tile = 5, cells = 6, stamp = 7,
+                            area = 8, press = 9, whole = 10, more = 11, wide = 12, got = 13,
+                            heap = 14, heaped = 15, pile = 16, ask = 17 };
+constexpr uint32_t kPacks = 1, kPiles = 2; // (see above)
+constexpr int kFarTiles = 34, kNearTiles = 8; // 305 m (the wide map reaches 229 to each side), 72 m (the sharp one 36)
+constexpr double kSoonTiles = 5; // 45 m: full ones are seen there, or will be in a moment
+constexpr int kSeenTiles = 24; // 215 m to each side: as far as the wide map is drawn (206 m; a square, to its corners 291)
+// ... and farther, for the distant tracks: 914 m, at most so many tiles (the nearest). Looked for when the player has gone some way.
+constexpr int kDistantTiles = 102, kDistantMoves = 6;
+constexpr size_t kMostDistant = 4096;
+constexpr uint32_t kMostParts = 192;           // a tile of nothing but noise
 
 struct Header {
     Kind kind = Kind::hello;
@@ -51,7 +76,7 @@ inline std::vector<uint8_t> message(const Header& h, const uint8_t* payload = nu
 inline bool read(const uint8_t* m, size_t size, Header& h)
 {
     if (size < kHeader || size > kHeader + kPayload || m[0] != 'X' || m[1] != 'S' || m[2] != kWire) return false;
-    if (m[3] < uint8_t(Kind::hello) || m[3] > uint8_t(Kind::stamp)) return false;
+    if (m[3] < uint8_t(Kind::hello) || m[3] > uint8_t(Kind::ask)) return false;
     auto u32 = [&](size_t at) { return uint32_t(m[at]) | uint32_t(m[at + 1]) << 8 | uint32_t(m[at + 2]) << 16 | uint32_t(m[at + 3]) << 24; };
     h.kind = Kind(m[3]), h.session = u32(4), h.x = int32_t(u32(8)), h.z = int32_t(u32(12)), h.version = u32(16);
     h.filled = uint64_t(u32(20)) | uint64_t(u32(24)) << 32, h.spare = u32(28);
@@ -124,6 +149,7 @@ private:
 struct Counts {
     uint64_t in = 0, out = 0, bytes_in = 0, bytes_out = 0, dropped = 0, refused = 0, queued_away = 0;
     uint64_t tiles = 0; // whole tiles sent (host)
+    uint64_t wides = 0, again = 0; // far forms sent; tiles sent again as nobody said they came (host)
     uint64_t limited = 0; // more than a player may send (host): not looked at
 };
 
@@ -137,19 +163,31 @@ constexpr size_t kLeastCost = 128;
 constexpr size_t kPlayerRate = 32 * 1024, kTakenRate = 2 * kPlayerRate, kTakenBurst = 16 * kPlayerRate;
 constexpr uint32_t kMostChunks = 256; // messages a whole tile takes at most (every cell pressed: 154)
 
+// Packed tracks: few bytes can name many cells, and those are the work, so a press costs that too, on both sides alike.
+constexpr size_t kPackRate = 96 * 1024;  // from a player
+constexpr size_t kPackOut = 192 * 1024;  // to a player
+constexpr size_t work_of(size_t cells) { return 512 + cells / 8; }
+constexpr size_t kPileWork = 4096, kLookWork = 4096; // a tile of piled snow; looking through all there is around a player
+
 class Budget {
 public:
+    void rate(size_t bytes_a_second) { rate_ = double(bytes_a_second), burst_ = 8 * rate_; }
     // False: too much from this one.
     bool take(size_t size, uint64_t now_ms)
     {
-        if (now_ms > last_ms_) left_ = std::min(double(kTakenBurst), left_ + double(now_ms - last_ms_) * double(kTakenRate) / 1000.0), last_ms_ = now_ms;
+        if (now_ms > last_ms_) left_ = std::min(burst_, left_ + double(now_ms - last_ms_) * rate_ / 1000.0), last_ms_ = now_ms;
         const double cost = double(std::max(size, kLeastCost));
         if (left_ < cost) return false;
         left_ -= cost;
         return true;
     }
+    // Work whose cost is only known once it is done: begun while anything is left, and all of it owed. (Who owes gets nothing done
+    // until it is made up for.)
+    bool begin(uint64_t now_ms) { return take(0, now_ms); }
+    void owe(size_t cost) { left_ = std::max(left_ - double(cost), -burst_); }
 
 private:
+    double rate_ = double(kTakenRate), burst_ = double(kTakenBurst);
     double left_ = double(kTakenBurst);
     uint64_t last_ms_ = 0;
 };
@@ -174,11 +212,14 @@ class Pacer {
 public:
     static constexpr size_t kQueueBytes = 4u << 20;
     explicit Pacer(size_t rate = 64 * 1024, size_t least = 0) : rate_(rate), least_(least) {}
-    bool push(std::vector<uint8_t> m)
+    void rate(size_t bytes_a_second) { rate_ = bytes_a_second; }
+    bool room(size_t bytes) const { return queued_ + bytes <= kQueueBytes; }
+    // `work`: what it costs besides its bytes.
+    bool push(std::vector<uint8_t> m, size_t work = 0)
     {
-        if (queued_ + m.size() > kQueueBytes) return false;
+        if (!room(m.size())) return false;
         queued_ += m.size();
-        q_.push_back(std::move(m));
+        q_.push_back({std::move(m), work});
         return true;
     }
     template <class F>
@@ -188,10 +229,11 @@ public:
         else allowance_ = double(rate_) / 10;
         last_ms_ = now_ms;
         while (!q_.empty()) {
-            const double cost = double(std::max(q_.front().size(), least_));
-            if (allowance_ < cost || !send(q_.front())) break; // (the transport is full: later)
+            const std::vector<uint8_t>& m = q_.front().first;
+            const double cost = double(std::max(m.size(), least_) + q_.front().second);
+            if (allowance_ < cost || !send(m)) break; // (the transport is full: later)
             allowance_ -= cost;
-            queued_ -= q_.front().size();
+            queued_ -= m.size();
             q_.pop_front();
         }
     }
@@ -202,16 +244,81 @@ private:
     size_t rate_, least_, queued_ = 0;
     double allowance_ = 0;
     uint64_t last_ms_ = 0;
-    std::deque<std::vector<uint8_t>> q_;
+    std::deque<std::pair<std::vector<uint8_t>, size_t>> q_;
 };
+
+// Something packed on its way in parts: h as for all of it, `work` counted with the first. False: no room (nothing queued).
+inline bool push_parts(Pacer& out, Header h, const std::vector<uint8_t>& packed, size_t work = 0)
+{
+    const size_t parts = (packed.size() + kPayload - 1) / kPayload;
+    if (!parts || parts > kMostParts || !out.room(packed.size() + parts * kHeader)) return false;
+    for (size_t i = 0; i < parts; ++i) {
+        h.spare = uint32_t(i) << 16 | uint32_t(parts);
+        const size_t at = i * kPayload;
+        out.push(message(h, packed.data() + at, std::min(packed.size() - at, kPayload)), i ? 0 : work);
+    }
+    return true;
+}
+// ... and put together again. Parts of one thing follow each other (Steam keeps the order); where one is missing the thing is
+// dropped, and comes again when nobody says it arrived.
+class Joining {
+public:
+    // True: `all` is complete. ok: false where the part itself is no good.
+    bool take(const Header& h, const uint8_t* payload, size_t n, bool& ok)
+    {
+        const uint32_t part = h.spare >> 16, parts = h.spare & 0xffff;
+        ok = n && part < parts && parts <= kMostParts && (n == kPayload || part + 1 == parts);
+        if (!ok) return false;
+        if (!part) at_ = h, next_ = 0, all.clear();
+        if (part != next_ || h.kind != at_.kind || h.x != at_.x || h.z != at_.z || h.version != at_.version || h.filled != at_.filled ||
+            parts != (at_.spare & 0xffff)) {
+            next_ = ~0u;
+            return false;
+        }
+        all.insert(all.end(), payload, payload + n);
+        return ++next_ == parts ? (next_ = ~0u, true) : false;
+    }
+    std::vector<uint8_t> all;
+
+private:
+    Header at_;
+    uint32_t next_ = ~0u;
+};
+
+// Piled snow as messages (parts) and back.
+constexpr Kind kPileKinds[4] = {Kind::heap, Kind::heaped, Kind::pile, Kind::ask}; // (as PileMail::What)
+inline bool push_piles(Pacer& out, uint32_t session, const PileMail& m, size_t work = 0)
+{
+    Header h;
+    h.kind = kPileKinds[m.what], h.session = session, h.x = m.x, h.z = m.z, h.version = m.version, h.filled = m.filled;
+    return m.bytes.empty() ? out.push(message(h)) : push_parts(out, h, m.bytes, work);
+}
+inline PileMail pile_mail(const Header& h, std::vector<uint8_t> bytes)
+{
+    return {PileMail::What(std::find(std::begin(kPileKinds), std::end(kPileKinds), h.kind) - std::begin(kPileKinds)), h.x, h.z, h.version, h.filled, std::move(bytes)};
+}
+constexpr uint64_t kOwnPiles = 0;                // the peer number of the hosting game itself, for its piles
 
 // --- the host (a dedicated server, or a player hosting) ---------------------------------------------------------------
 class Host {
 public:
     static constexpr size_t kMostWant = 72; // (tile x, z, version) entries in one want
     Host(uint32_t session, Send send, size_t most_bytes = kStoreBytes) : session_(session), send_(std::move(send)), store_(most_bytes) {}
+    Host(const Host&) = delete;
+    Host& operator=(const Host&) = delete;
 
+    bool offers = true, piles_too = true; // tracks packed, piles (off: as before 0.3.2, for the tests)
     Store& store() { return store_; }
+    PileStore& piles() { return piles_.store; }
+    PileClient* own_piles = nullptr; // the hosting game's own side (none on a dedicated server)
+    // ... and what that says, and where the game is.
+    bool from_own(const PileMail& m)
+    {
+        if (m.what == PileMail::ask) piles_.ask(kOwnPiles, m, now_ms_);
+        else piles_.take(kOwnPiles, m, store_.filled(), now_ms_, emit_);
+        return true;
+    }
+    void own_is_at(int32_t x, int32_t z) { piles_.area(kOwnPiles, x, z); }
     uint32_t session() const { return session_; }
     const Counts& counts() const { return counts_; }
     size_t peers() const { return peers_.size(); }
@@ -223,7 +330,10 @@ public:
         snow_ = s;
         if (!thawed) return;
         store_.clear();
-        for (auto& [peer, p] : peers_) send_snow(peer, p);
+        packed_.clear(), packed_bytes_ = 0;
+        piles_.clear();
+        if (own_piles) own_piles->clear();
+        for (auto& [peer, p] : peers_) p.there.clear(), p.order.clear(), p.distant.clear(), p.later.clear(), p.distant_later.clear(), send_snow(peer, p);
         snow_ms_ = now_ms;
     }
     // The most snow the players told of in the last kToldMs, less what melted since (false: none did).
@@ -254,6 +364,8 @@ public:
             p.seen_ms = now_ms;
             if (!p.in.take(size, now_ms)) return ++counts_.limited, void();
             if (p.session != session_) p.session = session_, p.out.clear(), p.follows.clear(), p.sent.clear(), p.waiting.clear(), p.turn.clear();
+            if (offers && (h.spare & kPacks) && !p.packs) p.packs = true, p.in.rate(2 * kPackRate), p.out.rate(kPackOut);
+            p.piles = p.packs && piles_too && (h.spare & kPiles);
             if (n) p.told = told, p.told_ms = now_ms;
             send_snow(peer, p);
             return;
@@ -268,12 +380,39 @@ public:
             bool up = false;
             const uint32_t before = store_.version(h.x, h.z);
             if (!n || !store_.put(h.x, h.z, payload, n, h.filled, &up)) return ++counts_.refused, void();
-            if (up) forward(peer, h, before, store_.version(h.x, h.z), payload, n);
+            if (up) forward(peer, h, before, store_.version(h.x, h.z), payload, n), follow_on(peer, h, before, store_.version(h.x, h.z), nullptr, payload, n);
             // (every put, also one that raised nothing: the player knows it arrived and doesn't send it again)
             Header s;
             s.kind = Kind::stamp, s.session = session_, s.x = h.x, s.z = h.z, s.version = store_.version(h.x, h.z), s.spare = before,
             s.filled = store_.filled();
             queue(peer, p, message(s));
+            return;
+        }
+        if (h.kind == Kind::press) return take_press(peer, p, h, payload, n);
+        if (h.kind == Kind::heap || h.kind == Kind::ask) return take_piles(peer, p, h, payload, n);
+        if (h.kind == Kind::area) {
+            if (n || !p.packs || !tile_in_reach(h.x, h.z)) return ++counts_.refused, void();
+            const bool same = p.placed && p.lost == h.version && p.x == h.x && p.z == h.z;
+            if (!same) {
+                if (!p.in.begin(now_ms)) return ++counts_.limited, void();
+                p.in.owe(kLookWork);
+            }
+            if (p.placed && p.lost != h.version) p.there.clear(), p.looked = false; // (it let go of tiles: which, only it knows)
+            p.placed = true, p.lost = h.version, p.x = h.x, p.z = h.z;
+            if (!same) look_around(p);
+            if (!p.looked || std::max(std::abs(p.x - p.looked_x), std::abs(p.z - p.looked_z)) >= kDistantMoves) look_far(p);
+            if (p.piles) piles_.area(peer, h.x, h.z);
+            return;
+        }
+        if (h.kind == Kind::got) {
+            if (!p.packs || !n || n % 12 || h.spare > 1) return ++counts_.refused, void();
+            for (size_t i = 0; i < n; i += 12) {
+                int32_t x, z;
+                uint32_t v;
+                std::memcpy(&x, payload + i, 4), std::memcpy(&z, payload + i + 4, 4), std::memcpy(&v, payload + i + 8, 4);
+                const auto t = p.there.find(tile_key(x, z));
+                if (t != p.there.end()) h.spare ? t->second.got_wide = v : t->second.got = v;
+            }
             return;
         }
         if (h.kind == Kind::want) {
@@ -309,6 +448,10 @@ public:
         if (chunks.empty() || !store_.raise(x, z, cells, uint32_t(chunks.size()))) return;
         Header h;
         h.x = x, h.z = z, h.filled = store_.filled();
+        if (packers()) {
+            const std::vector<uint8_t> packed = pack(cells, now.data());
+            follow_on(~0ull, h, before, store_.version(x, z), &packed, nullptr, 0);
+        }
         for (const auto& c : chunks) forward(~0ull, h, before, ++version, c.data(), c.size()), before = version;
     }
     // Every frame or tick: paced sending, snow every few seconds, peers gone quiet forgotten.
@@ -316,16 +459,26 @@ public:
     {
         now_ms_ = now_ms;
         if (now_ms - settled_ms_ >= kSettleMs) settled_ms_ = now_ms, store_.settle();
+        store_.pack_cold(now_ms);
         send_waiting();
+        // (first what costs little and is seen from afar, the far forms and the piles; the full tiles take what is left)
+        Turn turn;
+        send_around(turn, true);
+        piles_.tick(store_.filled(), now_ms, emit_, [&](uint64_t peer) {
+            const auto it = peers_.find(peer);
+            return peer == kOwnPiles || (it != peers_.end() && it->second.out.queued() < kTilesAhead);
+        });
+        send_around(turn, false);
         const bool snow_due = now_ms - snow_ms_ >= 5000;
         if (snow_due) snow_ms_ = now_ms;
         for (auto it = peers_.begin(); it != peers_.end();) {
             Peer& p = it->second;
             if (now_ms - p.seen_ms > kQuietMs) {
+                piles_.leave(it->first);
                 it = peers_.erase(it);
                 continue;
             }
-            if (snow_due) send_snow(it->first, p);
+            if (snow_due) again(p), send_snow(it->first, p); // (again: only while nothing waits to go out)
             if (snow_due) {
                 for (auto f = p.follows.begin(); f != p.follows.end();) f = now_ms - f->second > kFollowMs ? p.follows.erase(f) : std::next(f);
                 for (auto f = p.sent.begin(); f != p.sent.end();) f = now_ms - f->second.second >= kResentMs ? p.sent.erase(f) : std::next(f);
@@ -338,7 +491,7 @@ public:
             ++it;
         }
     }
-    void leave(uint64_t peer) { peers_.erase(peer); }
+    void leave(uint64_t peer) { peers_.erase(peer), piles_.leave(peer); }
 
     static constexpr uint64_t kQuietMs = 120000;  // (players say hello every 30 s)
     static constexpr uint64_t kToldMs = 90000;    // what a player said of its snow counts this long
@@ -355,6 +508,13 @@ public:
     static constexpr int kTilesPerTick = 4;
     static constexpr size_t kTilesAhead = 32 * 1024;
     static constexpr size_t kMostWaiting = 1024; // for each player (asked for longest ago: dropped, it asks again if it is near)
+    // To players that take them packed: what has to be worked out first a tick, for all of them together (a full tile about
+    // 0.6 ms, a far form 0.15; what is worked out is kept for the next player). A far tile someone is pressing in goes again
+    // every kLaterMs; what nobody said arrived, after kLostMs.
+    static constexpr int kPacksPerTick = 2, kWidesPerTick = 8, kSendsPerTick = 64;
+    static constexpr uint64_t kLaterMs = 500, kLostMs = 15000;
+    static constexpr size_t kMostThere = 32768;       // tiles noted for each player
+    static constexpr size_t kPackedBytes = 16u << 20; // kept worked out
 
 private:
     struct Peer {
@@ -366,6 +526,26 @@ private:
         std::unordered_map<uint64_t, std::pair<uint32_t, uint64_t>> sent; // whole tiles sent to it: version, when
         std::unordered_map<uint64_t, uint32_t> waiting; // tiles it asked for and gets in turn: the version it has
         std::deque<uint64_t> turn;                      // ... in the order it asked
+        // A player that takes tracks packed: what it was sent of each tile (full, far form) and said it got.
+        bool packs = false, placed = false, piles = false;
+        int32_t x = 0, z = 0; // the tile it is in
+        uint32_t lost = 0;
+        struct There {
+            uint32_t full = 0, wide = 0, got = 0, got_wide = 0;
+            uint64_t when = 0;
+        };
+        std::unordered_map<uint64_t, There> there;
+        std::set<std::pair<int, uint64_t>> order;  // what it needs: how soon (lower first), 2 x that + 1 for a full tile; which tile
+        std::unordered_set<uint64_t> later;        // tiles something was pressed in: looked at every kLaterMs
+        uint64_t later_ms = 0;
+        // Tiles farther away than that, only their far forms: how far, which; those that changed (looked at now and then).
+        std::set<std::pair<int, uint64_t>> distant;
+        std::unordered_set<uint64_t> distant_later;
+        uint64_t distant_ms = 0;
+        bool looked = false;
+        int32_t looked_x = 0, looked_z = 0;
+        uint32_t turns = 0;
+        Joining joining;
         Pacer out;
     };
     void queue(uint64_t peer, Peer& p, std::vector<uint8_t> m)
@@ -373,10 +553,258 @@ private:
         if (!p.out.push(std::move(m))) ++counts_.queued_away;
         (void)peer;
     }
+    // --- players that take tracks packed ---
+    bool packers() const
+    {
+        for (const auto& [peer, p] : peers_) if (p.packs && p.placed) return true;
+        return false;
+    }
+    static double tiles_off(const Peer& p, int32_t x, int32_t z) { return std::hypot(double(x) - p.x, double(z) - p.z); }
+    static constexpr int kSoonAfter = kFarTiles * 4 + 4; // in the order: the far forms of what is seen are before that
+    // What it needs of a tile now goes in its order: first the far forms of all that is seen, nearest first; then the full ones around the
+    // player, the far forms beyond, and the other full ones. (A far form is 0.4 KB, a full one 20: on a plowed road the full ones alone
+    // take all there is to send while the player drives, and whatever comes after them never goes.)
+    void needs(Peer& p, int32_t x, int32_t z, uint32_t v)
+    {
+        const double off = tiles_off(p, x, z);
+        if (!v || off > kDistantTiles) return;
+        const auto t = p.there.find(tile_key(x, z));
+        const uint32_t full = t == p.there.end() ? 0 : t->second.full, wide = t == p.there.end() ? 0 : t->second.wide;
+        if (off > kFarTiles) {
+            if (std::max(full, wide) < v) p.distant.insert({int(off * 4), tile_key(x, z)});
+            return;
+        }
+        const bool seen = std::max(std::abs(x - p.x), std::abs(z - p.z)) <= kSeenTiles;
+        constexpr int kSoon = kSoonAfter, kBeyond = kSoon + int(kSoonTiles) * 4 + 4;
+        if (std::max(full, wide) < v) p.order.insert({(int(off * 4) + (seen ? 0 : kBeyond)) * 2, tile_key(x, z)});
+        if (full < v && off <= kNearTiles) p.order.insert({(int(off * 4) + (off <= kSoonTiles ? kSoon : kBeyond + 4 * kFarTiles)) * 2 + 1, tile_key(x, z)});
+    }
+    // It is in another tile: what it needs from here.
+    void look_around(Peer& p)
+    {
+        p.order.clear();
+        for (int32_t z = p.z - kFarTiles; z <= p.z + kFarTiles; ++z)
+            for (int32_t x = p.x - kFarTiles; x <= p.x + kFarTiles; ++x) needs(p, x, z, store_.version(x, z));
+    }
+    // Everything beyond that: through all there is, not through all the places there are.
+    void look_far(Peer& p)
+    {
+        p.looked = true, p.looked_x = p.x, p.looked_z = p.z;
+        p.distant.clear();
+        store_.each([&](int32_t x, int32_t z, uint32_t v) {
+            if (const double off = tiles_off(p, x, z); off > kFarTiles && off <= kDistantTiles) needs(p, x, z, v);
+        });
+        while (p.distant.size() > kMostDistant) p.distant.erase(std::prev(p.distant.end()));
+    }
+    // A tile went from version `before` to `after` by what is packed (or by a chunk, from a player that doesn't pack): on to
+    // the players near that have it as it was before; the others get the tile, in their order.
+    void follow_on(uint64_t from, Header h, uint32_t before, uint32_t after, const std::vector<uint8_t>* packed, const uint8_t* chunk, size_t size)
+    {
+        const uint64_t key = tile_key(h.x, h.z);
+        std::vector<uint8_t> with;
+        for (auto& [peer, p] : peers_) {
+            if (!p.packs || !p.placed) continue;
+            const double off = tiles_off(p, h.x, h.z);
+            if (off > kFarTiles) {
+                if (off <= kDistantTiles && p.distant_later.size() < kMostDistant) p.distant_later.insert(key);
+                continue;
+            }
+            const auto t = p.there.find(key);
+            const bool had = !before || (t != p.there.end() && t->second.full == before); // (nothing there before: nothing missed)
+            if (peer == from) {
+                if (had) noted(p, key).full = after;
+                else p.later.insert(key);
+                continue;
+            }
+            if (!had || off > kNearTiles) {
+                p.later.insert(key);
+                continue;
+            }
+            h.session = session_, h.version = after;
+            bool sent;
+            if (packed) {
+                if (with.empty()) with.resize(4), std::memcpy(with.data(), &before, 4), with.insert(with.end(), packed->begin(), packed->end());
+                h.kind = Kind::more;
+                sent = push_parts(p.out, h, with);
+            } else {
+                h.kind = Kind::cells, h.spare = before;
+                sent = p.out.push(message(h, chunk, size));
+            }
+            if (sent) noted(p, key).full = after;
+            else ++counts_.queued_away, p.later.insert(key);
+        }
+    }
+    typename Peer::There& noted(Peer& p, uint64_t key)
+    {
+        if (p.there.size() >= kMostThere && !p.there.count(key)) keep_newest(p.there, kMostThere - 1, [](const typename Peer::There& t) { return t.when; });
+        auto& t = p.there[key];
+        t.when = now_ms_;
+        return t;
+    }
+    void take_press(uint64_t peer, Peer& p, const Header& h, const uint8_t* payload, size_t n)
+    {
+        bool ok = true;
+        if (!p.packs || !tile_in_reach(h.x, h.z) || h.filled > store_.filled()) return ++counts_.refused, void();
+        if (!p.joining.take(h, payload, n, ok)) return counts_.refused += !ok, void();
+        if (!p.in.begin(now_ms_)) return ++counts_.limited, void();
+        std::vector<uint8_t> cells(kBytes, 0);
+        size_t named = 0;
+        const bool good = unpack(p.joining.all.data(), p.joining.all.size(), cells.data(), &named);
+        p.in.owe(work_of(good ? named : kCells));
+        if (!good) return ++counts_.refused, void();
+        // (for players that don't pack: the same as chunks, a version for each)
+        std::vector<std::vector<uint8_t>> chunks;
+        const uint64_t key = tile_key(h.x, h.z);
+        for (const auto& [other, o] : peers_)
+            if (other != peer && !o.packs && o.follows.count(key)) { encode(cells.data(), nullptr, kPayload, chunks); break; }
+        uint32_t before = store_.version(h.x, h.z), version = store_.newest();
+        bool up = false;
+        if (!store_.merge(h.x, h.z, cells.data(), h.filled, &up, uint32_t(std::max<size_t>(chunks.size(), 1)))) return ++counts_.refused, void();
+        const uint32_t after = store_.version(h.x, h.z);
+        Header s;
+        s.kind = Kind::stamp, s.session = session_, s.x = h.x, s.z = h.z, s.version = after, s.spare = before, s.filled = store_.filled();
+        if (up) {
+            follow_on(peer, h, before, after, &p.joining.all, nullptr, 0);
+            for (const auto& c : chunks) forward(peer, h, before, ++version, c.data(), c.size()), before = version;
+        }
+        queue(peer, p, message(s));
+    }
+    void take_piles(uint64_t peer, Peer& p, const Header& h, const uint8_t* payload, size_t n)
+    {
+        if (!p.piles || !tile_in_reach(h.x, h.z)) return ++counts_.refused, void();
+        if (h.kind == Kind::ask) {
+            if (n) return ++counts_.refused, void();
+            if (!p.in.begin(now_ms_)) return ++counts_.limited, void();
+            if (h.version) p.in.owe(kLookWork);
+            return piles_.ask(peer, pile_mail(h, {}), now_ms_);
+        }
+        bool ok = true;
+        if (!p.joining.take(h, payload, n, ok)) return counts_.refused += !ok, void();
+        if (!p.in.begin(now_ms_)) return ++counts_.limited, void();
+        p.in.owe(kPileWork);
+        if (!piles_.take(peer, pile_mail(h, p.joining.all), store_.filled(), now_ms_, emit_)) ++counts_.refused;
+    }
+    // A tile worked out for the way: kept until its version changes.
+    struct Packed {
+        uint32_t version = 0;
+        uint64_t filled = 0;
+        std::vector<uint8_t> bytes;
+    };
+    const Packed* packed(uint64_t key, bool wide, int& left)
+    {
+        const int32_t x = int32_t(uint32_t(key >> 32)), z = int32_t(uint32_t(key));
+        Packed& k = packed_[{key, wide}];
+        if (k.version && k.version == store_.version(x, z)) return &k;
+        if (!wide) { // (kept packed already: nothing to work out)
+            uint32_t v = 0;
+            uint64_t filled = 0;
+            if (const auto* ready = store_.kept_packed(x, z, v, filled)) {
+                packed_bytes_ -= k.bytes.size(), k = {v, filled, *ready}, packed_bytes_ += k.bytes.size();
+                return &k;
+            }
+        }
+        if (left <= 0) return nullptr;
+        --left;
+        packed_bytes_ -= k.bytes.size();
+        std::vector<uint8_t> cells(kBytes);
+        if (!store_.kept(x, z, cells.data(), k.version, k.filled)) return packed_.erase({key, wide}), nullptr;
+        if (wide) {
+            uint8_t w[kWideBytes];
+            wide_of(cells.data(), w);
+            k.bytes = pack_wide(w);
+        } else {
+            k.bytes = pack(cells.data(), nullptr);
+        }
+        packed_bytes_ += k.bytes.size();
+        return &k;
+    }
+    struct Turn { int fulls = kPacksPerTick, wides = kWidesPerTick, sends = kSendsPerTick; }; // what is left to do in this tick
+    // far_only: only the far forms that come before every full tile.
+    void send_around(Turn& turn, bool far_only)
+    {
+        std::vector<Peer*> who;
+        for (auto& [peer, p] : peers_) {
+            if (!p.packs || !p.placed) continue;
+            if (!p.later.empty() && now_ms_ - p.later_ms >= kLaterMs) {
+                p.later_ms = now_ms_;
+                for (uint64_t key : p.later) {
+                    const int32_t x = int32_t(uint32_t(key >> 32)), z = int32_t(uint32_t(key));
+                    needs(p, x, z, store_.version(x, z));
+                }
+                p.later.clear();
+            }
+            if (!far_only && !p.distant_later.empty() && now_ms_ - p.distant_ms >= kDistantMs) {
+                p.distant_ms = now_ms_;
+                for (uint64_t key : p.distant_later) {
+                    const int32_t x = int32_t(uint32_t(key >> 32)), z = int32_t(uint32_t(key));
+                    needs(p, x, z, store_.version(x, z));
+                }
+                p.distant_later.clear();
+            }
+            if (!p.order.empty() || (!far_only && !p.distant.empty())) who.push_back(&p);
+        }
+        if (who.empty()) return;
+        if (packed_bytes_ > kPackedBytes) packed_.clear(), packed_bytes_ = 0;
+        std::rotate(who.begin(), who.begin() + ptrdiff_t(first_++ % who.size()), who.end());
+        for (bool any = true; any && turn.sends > 0;) {
+            any = false;
+            for (Peer* p : who)
+                if (turn.sends > 0 && p->out.queued() < kTilesAhead) {
+                    // (one full tile to so many far forms of what is far away: those are half of the bytes then)
+                    const bool far_first = !far_only && !p->distant.empty() && ++p->turns % 32;
+                    if ((far_first && send_one(*p, p->distant, turn, false, true)) || send_one(*p, p->order, turn, far_only, false)) any = true, --turn.sends;
+                }
+        }
+    }
+    // The next thing in its order. False: nothing for now (what comes next has to be worked out first: next tick).
+    static constexpr uint64_t kDistantMs = 3000; // what changes far away goes out again this often
+    // order: its order, or what is far away (distant: far forms only).
+    bool send_one(Peer& p, std::set<std::pair<int, uint64_t>>& order, Turn& turn, bool far_only, bool distant)
+    {
+        while (!order.empty()) {
+            const auto [when, key] = *order.begin();
+            const bool full = !distant && (when & 1);
+            if (far_only && (full || when >= kSoonAfter * 2)) return false;
+            const int32_t x = int32_t(uint32_t(key >> 32)), z = int32_t(uint32_t(key));
+            const uint32_t v = store_.version(x, z);
+            const auto t = p.there.find(key);
+            const uint32_t has = t == p.there.end() ? 0 : full ? t->second.full : std::max(t->second.full, t->second.wide);
+            if (!v || has >= v) { // (gone, or it came by another way)
+                order.erase(order.begin());
+                continue;
+            }
+            const Packed* k = packed(key, !full, full ? turn.fulls : turn.wides);
+            if (!k) return false;
+            order.erase(order.begin());
+            auto& note = noted(p, key);
+            if (k->bytes.empty()) { // (all of it 0: nothing to see)
+                (full ? note.full : note.wide) = v, (full ? note.got : note.got_wide) = v;
+                continue;
+            }
+            Header h;
+            h.kind = full ? Kind::whole : Kind::wide, h.session = session_, h.x = x, h.z = z, h.version = k->version, h.filled = k->filled;
+            if (!push_parts(p.out, h, k->bytes)) return ++counts_.queued_away, p.later.insert(key), false;
+            (full ? note.full : note.wide) = v;
+            ++(full ? counts_.tiles : counts_.wides);
+            return true;
+        }
+        return false;
+    }
+    // What it was sent long ago and never said it got: as if never sent.
+    void again(Peer& p)
+    {
+        for (auto& [key, t] : p.there) {
+            if ((t.full == t.got && t.wide == t.got_wide) || now_ms_ - t.when < kLostMs || p.out.queued()) continue;
+            if (t.full != t.got) t.full = 0;
+            if (t.wide != t.got_wide) t.wide = 0;
+            t.got = t.full, t.got_wide = t.wide;
+            p.later.insert(key), ++counts_.again;
+        }
+    }
     void send_snow(uint64_t peer, Peer& p)
     {
         Header h;
-        h.kind = Kind::snow, h.session = session_, h.filled = store_.filled();
+        h.kind = Kind::snow, h.session = session_, h.filled = store_.filled(), h.spare = offers ? kPacks | (piles_too ? kPiles : 0) : 0;
         std::vector<uint8_t> s;
         put_snow(s, snow_);
         queue(peer, p, message(h, s.data(), s.size()));
@@ -450,6 +878,14 @@ private:
     std::unordered_map<uint64_t, Peer> peers_;
     uint64_t snow_ms_ = 0, now_ms_ = 0, settled_ms_ = 0;
     size_t first_ = 0; // who gets the first whole tile this tick
+    std::map<std::pair<uint64_t, bool>, Packed> packed_; // tile, whether its far form
+    size_t packed_bytes_ = 0;
+    PileHost piles_;
+    PileHost::Emit emit_ = [this](uint64_t peer, const PileMail& m) {
+        if (peer == kOwnPiles) return own_piles ? own_piles->receive(PileMail(m)), true : true;
+        const auto it = peers_.find(peer);
+        return it != peers_.end() && it->second.piles && push_piles(it->second.out, session_, m);
+    };
     Counts counts_;
 };
 
@@ -462,8 +898,16 @@ public:
     static constexpr uint64_t kReportMs = 5000;   // the snow this game told of counts this long
     static constexpr size_t kMostArriving = 1024; // whole tiles half here at once (the host sends them one after another)
     size_t remembered() const { return versions_.size() + arriving_.size(); } // tiles something is noted of
-    Client(uint64_t host, Send send) : host_(host), send_(std::move(send)), out_(kPlayerRate, kLeastCost) {}
+    Client(uint64_t host, Send send) : host_(host), send_(std::move(send)), out_(kPlayerRate, kLeastCost)
+    {
+        piles.send = [this](PileMail&& m) { return push_piles(out_, session_, m, m.what == PileMail::heap ? kPileWork : m.version ? kLookWork : 0); };
+    }
+    Client(const Client&) = delete;
+    Client& operator=(const Client&) = delete;
 
+    bool offers = true, piles_too = true; // as the host's
+    PileClient piles;           // (used while takes_piles())
+    bool takes_piles() const { return session_ && takes_piles_; }
     // Tiles from the host and from the other players (their cells, at the host's snow count).
     Store& received() { return received_; }
     bool joined() const { return session_ != 0; }
@@ -494,14 +938,21 @@ public:
             if (h.session != session_) { // a new host session: what was received belongs to another world
                 session_ = h.session;
                 received_.restart(), sent_.clear(), versions_.clear(), arriving_.clear();
+                wides_.clear(), got_.clear(), got_wide_.clear(), area_ms_ = 0;
                 out_.clear(); // (meant for the old one)
+                packs_ = takes_piles_ = false, out_.rate(kPlayerRate);
+                piles.start_over();
                 ++changes_;
             } else if (s.thaws != snow_.thaws) { // it all melted: the tracks too, everywhere
                 received_.clear(), sent_.clear(), versions_.clear(), arriving_.clear();
+                wides_.clear(), got_.clear(), got_wide_.clear();
+                piles.clear();
                 ++changes_, ++melts_;
             }
             snow_ = s;
             received_.set_filled(h.filled);
+            if (offers && (h.spare & kPacks) && !packs_) packs_ = true, out_.rate(kPackRate);
+            takes_piles_ = packs_ && piles_too && (h.spare & kPiles);
             return;
         }
         if (!session_ || h.session != session_) return ++counts_.refused, void();
@@ -509,7 +960,7 @@ public:
             if (n || !tile_in_reach(h.x, h.z)) return ++counts_.refused, void();
             if (received_.version(h.x, h.z)) { // (else it is long gone here: there is nothing to have a version of)
                 uint32_t& have = versions_[tile_key(h.x, h.z)];
-                if (have == h.spare) have = h.version;
+                if (have == h.spare || (packs_ && !h.spare)) have = h.version, came(h.x, h.z, have);
             }
             const auto s = sent_.find(tile_key(h.x, h.z));
             if (s != sent_.end() && s->second.unconfirmed) --s->second.unconfirmed;
@@ -526,7 +977,7 @@ public:
             if (versions_.size() > received_.count() + kMostArriving) forget_versions();
             uint32_t& have = versions_[tile_key(h.x, h.z)];
             if (h.kind == Kind::cells) {
-                if (have == h.spare) have = h.version; // (nothing missed in between; else the next want gets the whole tile)
+                if (have == h.spare || (packs_ && !h.spare)) have = h.version, came(h.x, h.z, have); // (nothing missed in between; else the next want gets the whole tile)
                 return;
             }
             // A whole tile counts once every chunk of it is here.
@@ -541,8 +992,42 @@ public:
             keep_newest(arriving_, kMostArriving, [](const Arriving& t) { return t.used; });
             return;
         }
+        if (h.kind == Kind::whole || h.kind == Kind::more || h.kind == Kind::wide) return take_packed(h, payload, n);
+        if ((h.kind == Kind::pile || h.kind == Kind::heaped) && takes_piles_) {
+            bool ok = true;
+            if (joining_.take(h, payload, n, ok)) piles.receive(pile_mail(h, joining_.all));
+            counts_.refused += !ok;
+            return;
+        }
         ++counts_.refused; // (a host doesn't send hello, put or want)
     }
+    // Whether the host takes and sends tracks packed: then here_is() says where this game is, and nothing has to be asked for.
+    bool packs() const { return packs_; }
+    // The tile this game's eye is in.
+    void here_is(int32_t x, int32_t z)
+    {
+        if (tile_in_reach(x, z) && (!placed_ || x != x_ || z != z_)) x_ = x, z_ = z, placed_ = true, moved_ = true;
+    }
+    // A tile's far form (0: none; else a number that changes with it) and its cells now (kWideBytes).
+    uint32_t wide_version(int32_t x, int32_t z) const
+    {
+        const auto it = wides_.find(tile_key(x, z));
+        return it == wides_.end() ? 0 : it->second.number;
+    }
+    bool wide(int32_t x, int32_t z, uint8_t* cells) const
+    {
+        const auto it = wides_.find(tile_key(x, z));
+        if (it == wides_.end() || !unpack_wide(it->second.packed.data(), it->second.packed.size(), cells)) return false;
+        const int since = int(std::min<uint64_t>(received_.filled() - it->second.filled, 255));
+        for (size_t i = 0; i < kWideBytes; ++i) cells[i] = uint8_t(std::max(int(cells[i]) - since, 0));
+        return true;
+    }
+    uint32_t newest_wide() const { return wide_number_; }
+    template <class F>
+    void each_wide(F&& f) const { for (const auto& [key, w] : wides_) f(int32_t(uint32_t(key >> 32)), int32_t(uint32_t(key)), w.number); } // (x, z, its number)
+    size_t wides() const { return wides_.size(); }
+    static constexpr size_t kMostWides = 12288;    // (3600 lie around, 4096 farther away; the rest was there before)
+    static constexpr uint64_t kAreaMs = 200, kGotMs = 500;
     // Cells this game pressed in a tile (kBytes, at the host's snow count): what went up since the last time goes to the host.
     void pressed(int32_t x, int32_t z, const uint8_t* cells)
     {
@@ -555,6 +1040,22 @@ public:
             for (uint8_t& c : s.cells) c = c > since ? uint8_t(c - since) : 0;
         }
         s.stamp = filled;
+        if (packs_) {
+            size_t named = 0;
+            const std::vector<uint8_t> packed = pack(cells, s.cells.data(), &named);
+            if (packed.empty()) return;
+            Header p;
+            p.kind = Kind::press, p.session = session_, p.x = x, p.z = z, p.filled = filled;
+            if (push_parts(out_, p, packed, work_of(named))) {
+                for (size_t i = 0; i < kBytes; ++i) s.cells[i] = std::max(s.cells[i], cells[i]);
+                s.used = ++clock_, s.pressed_ms = now_, ++s.unconfirmed;
+                if (!s.resent_ms) s.resent_ms = now_;
+            } else {
+                sent_.erase(tile_key(x, z)), ++counts_.queued_away;
+            }
+            pressed_here(x, z, cells);
+            return;
+        }
         std::vector<std::vector<uint8_t>> chunks;
         if (!encode(cells, s.cells.data(), kPayload, chunks)) return;
         Header h;
@@ -568,14 +1069,7 @@ public:
         } else {
             sent_.erase(tile_key(x, z)), ++counts_.queued_away; // (whole next time)
         }
-        // What we pressed counts as received too: the drawing side keeps it when it leaves and comes back.
-        received_.raise(x, z, cells);
-        while (sent_.size() > kMostSent) {
-            auto oldest = sent_.begin();
-            for (auto it = sent_.begin(); it != sent_.end(); ++it)
-                if (it->second.used < oldest->second.used) oldest = it;
-            sent_.erase(oldest);
-        }
+        pressed_here(x, z, cells);
     }
     // Tiles near this game (nearest first), each with nothing or the version it has: the host sends what is newer.
     void want(const std::vector<std::pair<int32_t, int32_t>>& tiles)
@@ -608,12 +1102,21 @@ public:
         if (now_ms - settled_ms_ >= kSettleMs) {
             settled_ms_ = now_ms;
             if (received_.settle()) forget_versions();
+            std::erase_if(wides_, [&](const auto& w) { return received_.filled() - w.second.filled >= w.second.highest; });
         }
         if (session_)
             for (auto& [key, s] : sent_) {
                 // (only what the host hasn't confirmed: Steam loses nothing, but a message can be refused on the way)
                 if (now_ms - s.pressed_ms > kRecentMs || now_ms - s.resent_ms < kResendMs || !s.unconfirmed) continue;
                 s.resent_ms = now_ms;
+                if (packs_) {
+                    size_t named = 0;
+                    const std::vector<uint8_t> packed = pack(s.cells.data(), nullptr, &named);
+                    Header p;
+                    p.kind = Kind::press, p.session = session_, p.x = int32_t(uint32_t(key >> 32)), p.z = int32_t(uint32_t(key)), p.filled = s.stamp;
+                    s.unconfirmed = push_parts(out_, p, packed, work_of(named)) ? 1 : 0;
+                    continue;
+                }
                 std::vector<std::vector<uint8_t>> chunks;
                 encode(s.cells.data(), nullptr, kPayload, chunks);
                 Header h;
@@ -627,12 +1130,20 @@ public:
         if (!hello_ms_ || now_ms - hello_ms_ >= (session_ && saying == said_ ? 30000u : 2000u)) {
             hello_ms_ = now_ms, said_ = saying;
             Header h;
-            h.kind = Kind::hello;
+            h.kind = Kind::hello, h.spare = offers ? kPacks | (piles_too ? kPiles : 0) : 0;
             std::vector<uint8_t> told;
             if (telling) put_snow(told, told_);
             const std::vector<uint8_t> m = message(h, told.data(), told.size());
             if (send_(host_, m)) ++counts_.out, counts_.bytes_out += m.size();
         }
+        // Where this game is: when it moves on, and now and then (the host may have forgotten it).
+        if (session_ && packs_ && placed_ && (!area_ms_ || (now_ms - area_ms_ >= kAreaMs && moved_) || now_ms - area_ms_ >= 5000)) {
+            area_ms_ = now_ms, moved_ = false;
+            Header h;
+            h.kind = Kind::area, h.session = session_, h.x = x_, h.z = z_, h.version = began_ + received_.trims() + wide_trims_;
+            out_.push(message(h));
+        }
+        if (now_ms - got_ms_ >= kGotMs) got_ms_ = now_ms, say_got(got_, 0), say_got(got_wide_, 1);
         out_.run(now_ms, [&](const std::vector<uint8_t>& m) {
             const bool ok = send_(host_, m);
             if (ok) ++counts_.out, counts_.bytes_out += m.size();
@@ -641,6 +1152,62 @@ public:
     }
 
 private:
+    // What we pressed counts as received too: the drawing side keeps it when it leaves and comes back.
+    void pressed_here(int32_t x, int32_t z, const uint8_t* cells)
+    {
+        received_.raise(x, z, cells);
+        while (sent_.size() > kMostSent) {
+            auto oldest = sent_.begin();
+            for (auto it = sent_.begin(); it != sent_.end(); ++it)
+                if (it->second.used < oldest->second.used) oldest = it;
+            sent_.erase(oldest);
+        }
+    }
+    void came(int32_t x, int32_t z, uint32_t version) { if (packs_) got_[tile_key(x, z)] = version; }
+    void say_got(std::unordered_map<uint64_t, uint32_t>& what, uint32_t wide)
+    {
+        Header h;
+        h.kind = Kind::got, h.session = session_, h.spare = wide;
+        std::vector<uint8_t> payload;
+        for (auto it = what.begin(); it != what.end();) {
+            const int32_t at[2] = {int32_t(uint32_t(it->first >> 32)), int32_t(uint32_t(it->first))};
+            const auto* a = reinterpret_cast<const uint8_t*>(at);
+            const auto* v = reinterpret_cast<const uint8_t*>(&it->second);
+            payload.insert(payload.end(), a, a + 8), payload.insert(payload.end(), v, v + 4);
+            it = what.erase(it);
+            if (payload.size() / 12 == Host::kMostWant || it == what.end()) out_.push(message(h, payload.data(), payload.size())), payload.clear();
+        }
+    }
+    void take_packed(const Header& h, const uint8_t* payload, size_t n)
+    {
+        bool ok = true;
+        if (!tile_in_reach(h.x, h.z)) return ++counts_.refused, void();
+        if (!joining_.take(h, payload, n, ok)) return counts_.refused += !ok, void();
+        const uint8_t* data = joining_.all.data();
+        size_t size = joining_.all.size();
+        const uint64_t key = tile_key(h.x, h.z);
+        received_.set_filled(h.filled);
+        if (h.kind == Kind::wide) {
+            uint8_t cells[kWideBytes];
+            if (!unpack_wide(data, size, cells)) return ++counts_.refused, void();
+            if (wides_.size() >= kMostWides && !wides_.count(key)) keep_newest(wides_, kMostWides - 1, [](const Wide& w) { return uint64_t(w.number); }), ++wide_trims_;
+            wides_[key] = {joining_.all, h.filled, ++wide_number_, *std::max_element(cells, cells + kWideBytes)};
+            got_wide_[key] = h.version;
+            return;
+        }
+        uint32_t before = 0;
+        if (h.kind == Kind::more) {
+            if (size < 5) return ++counts_.refused, void();
+            std::memcpy(&before, data, 4), data += 4, size -= 4;
+        }
+        std::vector<uint8_t> cells(kBytes, 0);
+        bool up = false;
+        if (!unpack(data, size, cells.data()) || !received_.merge(h.x, h.z, cells.data(), h.filled, &up)) return ++counts_.refused, void();
+        if (up) ++changes_;
+        if (versions_.size() > received_.count() + kMostArriving) forget_versions();
+        uint32_t& have = versions_[key];
+        if (h.kind == Kind::whole || !before || have == before) have = h.version, came(h.x, h.z, have);
+    }
     // What isn't here any more has no version either: asked for as a tile we have nothing of.
     void forget_versions()
     {
@@ -670,6 +1237,24 @@ private:
     uint64_t told_ms_ = 0;
     bool telling_ = false;
     int said_ = 0; // what the last hello said: nothing, or whether it snows and snow lies
+    // With a host that packs.
+    bool packs_ = false, takes_piles_ = false, placed_ = false, moved_ = false;
+    int32_t x_ = 0, z_ = 0;
+    uint64_t area_ms_ = 0, got_ms_ = 0;
+    Joining joining_;
+    std::unordered_map<uint64_t, uint32_t> got_, got_wide_; // came whole since the last time the host was told: version
+    struct Wide {
+        std::vector<uint8_t> packed;
+        uint64_t filled = 0;
+        uint32_t number = 0;
+        uint8_t highest = 0;
+    };
+    std::unordered_map<uint64_t, Wide> wides_;
+    uint32_t wide_number_ = 0, wide_trims_ = 0;
+    // Where its count of what it let go of begins: another one each time a game joins anew, so a host that still knows it from before (it was
+    // away for some seconds only) doesn't take it for one that has everything.
+    static uint32_t another() { static std::atomic<uint32_t> n{0}; return (n += 1u << 16); }
+    uint32_t began_ = another();
     Counts counts_;
 };
 

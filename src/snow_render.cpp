@@ -7,11 +7,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 namespace xmas {
 using namespace gl;
 
 namespace {
+constexpr int kFlakesADraw = 16384; // four corners each: as many as 16-bit indices reach
 GLint u(GLuint p, const char* name) { return glGetUniformLocation(p, name); }
 
 void set_light(GLuint p, const Frame& f, const Look& look)
@@ -36,6 +38,17 @@ void set_distance(unsigned p, const Frame& f)
     for (int r = 0; r < 4; ++r) from[r] = f.inv_a[12 + r] - f.inv_a[r] - f.inv_a[4 + r] - f.inv_a[8 + r];
     const float w = std::fabs(from[3]) > 1e-12f ? 1.0f / from[3] : 0.0f;
     glUniform3f(u(p, "depth_from"), from[0] * w, from[1] * w, from[2] * w);
+}
+
+bool set_haze(unsigned p, const Frame& f, const Look& look)
+{
+    const float strength = std::clamp(look.haze, 0.0f, 3.0f), k = 0.0045f * std::pow(std::clamp(f.amount, 0.0f, 1.0f), 1.3f) * strength;
+    glUniform1f(u(p, "haze_k"), k);
+    glUniform1f(u(p, "haze_max"), std::min(0.6f, 0.35f * strength));
+    glUniform1i(u(p, "use_weather"), f.weather_depth ? 1 : 0);
+    glUniform4fv(u(p, "w0"), 1, f.w0);
+    glUniformMatrix4fv(u(p, "wm3"), 1, 0, f.wm3);
+    return k > 0;
 }
 
 void set_lamps(unsigned p, const Frame& f)
@@ -106,12 +119,22 @@ bool Renderer::init()
     }
     flake_ = link(kFlakeVertex, kFlakeFragment, "flake", log_);
     far_ = link(kFarVertex, kFarFragment, "distant flake", log_);
-    haze_ = link(kFullVertex, kHazeFragment, "haze", log_);
+    haze_ = link(kSkyVertex, kHazeFragment, "haze", log_);
     if (!flake_ || !far_ || !haze_) return false;
     glGenVertexArrays(1, &vao_);
     glGenFramebuffers(1, &fb_);
     glGenQueries(4, queries_);
-    ready_ = vao_ && fb_;
+    glGenBuffers(1, &corners_);
+    if (vao_ && corners_) { // (the element buffer belongs to the vertex array; the caller puts its own back)
+        std::vector<uint16_t> at(size_t(kFlakesADraw) * 6);
+        for (size_t i = 0; i < size_t(kFlakesADraw); ++i)
+            for (size_t k = 0; k < 6; ++k) at[i * 6 + k] = uint16_t(i * 4 + (k < 3 ? k : k == 3 ? 0 : k - 2)); // corners 0 1 2, 0 2 3
+        glBindVertexArray(vao_);
+        glBindBuffer(ELEMENT_ARRAY_BUFFER, corners_);
+        glBufferData(ELEMENT_ARRAY_BUFFER, intptr_t(at.size() * sizeof at[0]), at.data(), STATIC_DRAW);
+        glBindVertexArray(0);
+    }
+    ready_ = vao_ && corners_ && fb_;
     if (!ready_) log_("snow: couldn't create its GL objects");
     return ready_;
 }
@@ -178,23 +201,17 @@ bool Renderer::draw(const Frame& f, const Look& look, const GameTarget* target)
     glBindTexture(TEXTURE_2D, f.weather_depth);
 
     // 1. Haze.
-    const float haze_k = 0.0045f * std::pow(amount, 1.3f) * std::clamp(look.haze, 0.0f, 3.0f);
-    if (haze_k > 0) {
+    if (amount > 0 && look.haze > 0) {
         const GLuint p = haze_;
         glUseProgram(p);
+        const bool any = set_haze(p, f, look);
         set_light(p, f, look);
         glUniform1i(u(p, "scene_depth"), 0);
         set_distance(p, f);
-        glUniformMatrix4fv(u(p, "inv_a"), 1, 0, f.inv_a);
+        glUniform3fv(u(p, "rays"), 3, f.rays);
         glUniform3fv(u(p, "row3"), 1, f.row3);
-        glUniform1f(u(p, "haze_k"), haze_k);
-        glUniform1f(u(p, "haze_max"), std::min(0.6f, 0.35f * std::clamp(look.haze, 0.0f, 3.0f)));
-        glUniform1f(u(p, "log_depth_far"), f.far_plane);
         glUniform1i(u(p, "weather_depth"), 1);
-        glUniform1i(u(p, "use_weather"), f.weather_depth ? 1 : 0);
-        glUniform4fv(u(p, "w0"), 1, f.w0);
-        glUniformMatrix4fv(u(p, "wm3"), 1, 0, f.wm3);
-        glDrawArrays(TRIANGLES, 0, 3);
+        if (any) glDrawArrays(TRIANGLES, 0, 3);
     }
 
     // A quarter fewer flakes than the shells were made for (they cost the most where much of the picture is
@@ -266,7 +283,7 @@ bool Renderer::draw(const Frame& f, const Look& look, const GameTarget* target)
         glUniform1f(u(p, "opacity"), 0.92f);
         set_lamps(p, f);
         const GLint off = u(p, "offs"), box = u(p, "box"), band = u(p, "band"), shell = u(p, "shell"),
-                    boost = u(p, "size_boost");
+                    boost = u(p, "size_boost"), first = u(p, "first");
         for (int s = kNearShells - 1; s >= 0; --s) { // far to near
             const Shell& sh = kShellTable[s];
             const int n = count(s, look.amount);
@@ -276,7 +293,10 @@ bool Renderer::draw(const Frame& f, const Look& look, const GameTarget* target)
             glUniform4f(band, sh.fade_in0, sh.fade_in1, sh.fade_out0, sh.fade_out1);
             glUniform1i(shell, s);
             glUniform1f(boost, s == 0 ? 1.0f : s == 1 ? 1.6f : 2.4f);
-            glDrawArraysInstanced(TRIANGLES, 0, 6, n);
+            for (int from = 0; from < n; from += kFlakesADraw) {
+                glUniform1i(first, from);
+                glDrawElements(TRIANGLES, std::min(n - from, kFlakesADraw) * 6, UNSIGNED_SHORT, nullptr);
+            }
         }
     }
 

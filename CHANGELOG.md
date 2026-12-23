@@ -1,5 +1,9 @@
 ﻿# Changelog
 
+## 0.3.2
+
+Plows push up real snow banks; wheels throw snow; tracks last longer; northern lights.
+
 ## 0.3.1
 
 Tracks stay twice as long by default: 120 minutes of heavy snowfall, not 60.

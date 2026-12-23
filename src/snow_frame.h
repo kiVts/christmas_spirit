@@ -21,6 +21,9 @@ inline bool set_camera(Frame& f, const double* vp, const double* weather, V3& ca
     double inv[16];
     if (!invert4(a, inv)) return false;
     for (int i = 0; i < 16; ++i) f.inv_a[i] = float(inv[i]);
+    double rays[9];
+    if (!sight_lines_of(vp, rays)) return false;
+    for (int i = 0; i < 9; ++i) f.rays[i] = float(rays[i]);
     // Row 3 gives the view depth; rows 0 and 1 the projection's scales (view rows are unit vectors).
     const double r3n = std::sqrt(el(vp, 3, 0) * el(vp, 3, 0) + el(vp, 3, 1) * el(vp, 3, 1) + el(vp, 3, 2) * el(vp, 3, 2));
     if (!(r3n > 1e-6)) return false;
