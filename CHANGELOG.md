@@ -1,5 +1,9 @@
 ﻿# Changelog
 
+## 0.3.3
+
+Fixes a crash when the game starts while it snows in the menu.
+
 ## 0.3.2
 
 Plows push up real snow banks; wheels throw snow; tracks last longer; northern lights.
