@@ -14,7 +14,7 @@ the graphics card draws all of it in one go, which translates to snow being more
 
 Amount, flake size, brightness, fall speed, sway, glints, streaks, distant snow, haze and wind can each be changed in the mod's settings; `enabled=0` brings back the game's own snow.
 
-## For server hosts: pay players for plowing
+## lua hook
 
 Addon scripts on your server can ask who plowed snow, and how much:
 
