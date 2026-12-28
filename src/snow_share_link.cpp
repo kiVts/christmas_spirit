@@ -7,6 +7,7 @@
 
 #include "snow_share_net.h"
 #include "snow_share_save.h"
+#include "snow_who.h"
 
 #include "game.h"
 #include "log.h"
@@ -426,7 +427,7 @@ void on_task(const swml_event*, void*)
         if (hosting) {
             g_client.reset();
             if (g_world_changed) g_host.reset(), g_own_piles.reset();
-            if (!g_host && !g_peers.empty()) {
+            if (!g_host && (!g_peers.empty() || credit::wanted())) { // (alone, once a script asks who plows)
                 g_host = std::make_unique<Host>(new_session(), &send_to);
                 g_own_piles = std::make_unique<PileClient>();
                 g_own_piles->send = [](PileMail&& m) { return g_host && g_host->from_own(m); };
@@ -453,6 +454,7 @@ void on_task(const swml_event*, void*)
         g_world_changed = false;
     }
     if (g_host) {
+        g_host->store().rose = credit::wanted() ? &credit::went_up : nullptr, g_host->on_who = credit::wanted() ? &credit::at_work : nullptr;
         SnowState most;
         bool told = g_host->told(now, most);
         if (!g_server && g_own_told && now < g_own_ms + Client::kReportMs) // (a game hosting: its own snow counts too, while it draws)
@@ -508,6 +510,18 @@ bool start(bool server)
     }
     g_started = true;
     return true;
+}
+
+bool asks_who()
+{
+    std::lock_guard guard(g_lock);
+    return g_host ? credit::wanted() : g_client && g_client->asks_who();
+}
+void at_work(const std::vector<BladeSeen>& blades)
+{
+    std::lock_guard guard(g_lock);
+    if (g_client) g_client->at_work(blades);
+    else if (g_host && credit::wanted()) for (const BladeSeen& b : blades) credit::at_work(b);
 }
 
 bool sharing()

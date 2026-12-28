@@ -32,6 +32,7 @@
 #include "snow_steps.h"
 #include "snow_throw.h"
 #include "snow_usually.h"
+#include "snow_who.h"
 #include "snow_world.h"
 
 #include "game.h"
@@ -700,6 +701,20 @@ void throw_snow(V3 eye, double dt, double lying)
     before = now;
     g_thrower.eye = eye, g_thrower.looked = !g_draws.empty(), g_thrower.sees = Gather::kBlades - 4;
     g_thrower.step(dt, ground, g_piles, g_gather.wheels, g_gather.blades, g_gather.rotors, g_gather.gliders, g_gather.bodies);
+    // Whose blades these are, for a host that pays for plowing.
+    static double told = 0;
+    if (now - told > 0.3) {
+        told = now;
+        if (link::asks_who()) {
+            std::vector<std::vector<std::array<double, 3>>> blades;
+            for (const auto& b : g_gather.blades) {
+                if (b.line.places.empty() || std::hypot(b.speed.x, b.speed.z) < 0.3) continue;
+                auto& places = blades.emplace_back();
+                for (const auto& p : b.line.places) places.push_back({p.foot.x, p.foot.y, p.foot.z});
+            }
+            if (!blades.empty()) link::at_work(credit::whose(blades));
+        }
+    }
     static double tidied = 0;
     if (now - tidied > 5) {            // (a mesh gone for a while: its buffers' names may be another's by now)
         tidied = now;
@@ -1723,6 +1738,7 @@ bool setup()
 // A dedicated server draws nothing: it keeps everyone's tracks and passes them on.
 bool install_server() { return link::start(true); }
 HookRegistrar reg_server{{"snow tracks", /*needs_known_build=*/false, &install_server, HookSide::server}};
+HookRegistrar reg_who{{"who plowed", /*needs_known_build=*/true, &credit::install_who}};
 ModSetup reg_setup{&setup};
 HookRegistrar reg_season{{"season", /*needs_known_build=*/true, &season::install}};
 

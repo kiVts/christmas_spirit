@@ -1,5 +1,9 @@
 ﻿# Changelog
 
+## 0.3.5
+
+Added a Lua hook for reading how much snow each player has plowed.
+
 ## 0.3.4
 
 Christmas all year; snow builds up slowly; plows and tracks fully shared.

@@ -8,7 +8,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
+namespace xmas::share { struct BladeSeen; }
 namespace xmas::link {
 
 // What a SWML that carries mods' messages itself says among its capabilities; one from before never sets it.
@@ -44,6 +46,9 @@ inline const char* missing_note(bool shared, bool tracks, bool swml_carries, boo
 {
     return shared && tracks && !swml_carries && !network_fixes ? "Synced snow needs Network Fixes" : nullptr;
 }
+// Someone wants to know whose blades are at work (a script of the host's), and: these are.
+bool asks_who();
+void at_work(const std::vector<share::BladeSeen>& blades);
 // Shared now: the host decides when the snow has melted, not this game.
 bool sharing();
 // A new world here (a game hosting starts afresh).

@@ -20,6 +20,9 @@
 //   press (player: as put), whole (host: a tile), more (host: another player's press; the first four bytes: the tile's
 //   version before it), wide (host: a tile's far form), got (player: tiles, versions, that came whole; spare 1: far forms).
 // ... and between two that say kPiles: piled snow (snow_share_piles.h), heap, heaped, pile and ask.
+// Since 0.3.5, to a host that asks (kWho in the spare of snow: one of its scripts wants to know who plows): who (player: the
+// blades it sees at work, a few times a second, 16 bytes each: the vehicle's number, which of its bodies (2 bytes), 2 spare, and the
+// blade's two ends on that body, from the middle of its box and along its sides, in centimetres).
 #pragma once
 #include "snow_share_pack.h"
 #include "snow_share_piles.h"
@@ -43,9 +46,17 @@ constexpr uint64_t kSettleMs = 60000; // tiles snowed full are looked for this o
 constexpr size_t kHeader = 32, kPayload = 864; // within the SDK's 896-byte messages
 enum class Kind : uint8_t { hello = 1, snow = 2, put = 3, want = 4, tile = 5, cells = 6, stamp = 7,
                             area = 8, press = 9, whole = 10, more = 11, wide = 12, got = 13,
-                            heap = 14, heaped = 15, pile = 16, ask = 17 };
+                            heap = 14, heaped = 15, pile = 16, ask = 17, who = 18 };
 constexpr uint32_t kPacks = 1, kPiles = 2; // (see above)
 constexpr uint32_t kManyFar = 4;           // a player that has room for every far form in reach (others: kMostDistant at a time)
+constexpr uint32_t kWho = 8;               // a host that wants to know whose blades are at work
+constexpr size_t kMostWho = 40;            // blades in one of those messages
+struct BladeSeen {
+    uint32_t vehicle = 0;
+    uint16_t body = 0, spare = 0;
+    int16_t au = 0, av = 0, bu = 0, bv = 0;
+};
+static_assert(sizeof(BladeSeen) == 16);
 constexpr int kFarTiles = 34, kNearTiles = 8; // 305 m (the wide map reaches 229 to each side), 72 m (the sharp one 36)
 constexpr double kSoonTiles = 5; // 45 m: full ones are seen there, or will be in a moment
 constexpr int kSeenTiles = 24; // 215 m to each side: as far as the wide map is drawn (206 m; a square, to its corners 291)
@@ -77,7 +88,7 @@ inline std::vector<uint8_t> message(const Header& h, const uint8_t* payload = nu
 inline bool read(const uint8_t* m, size_t size, Header& h)
 {
     if (size < kHeader || size > kHeader + kPayload || m[0] != 'X' || m[1] != 'S' || m[2] != kWire) return false;
-    if (m[3] < uint8_t(Kind::hello) || m[3] > uint8_t(Kind::ask)) return false;
+    if (m[3] < uint8_t(Kind::hello) || m[3] > uint8_t(Kind::who)) return false;
     auto u32 = [&](size_t at) { return uint32_t(m[at]) | uint32_t(m[at + 1]) << 8 | uint32_t(m[at + 2]) << 16 | uint32_t(m[at + 3]) << 24; };
     h.kind = Kind(m[3]), h.session = u32(4), h.x = int32_t(u32(8)), h.z = int32_t(u32(12)), h.version = u32(16);
     h.filled = uint64_t(u32(20)) | uint64_t(u32(24)) << 32, h.spare = u32(28);
@@ -311,6 +322,7 @@ public:
     bool offers = true, piles_too = true; // tracks packed, piles (off: as before 0.3.2, for the tests)
     Store& store() { return store_; }
     PileStore& piles() { return piles_.store; }
+    void (*on_who)(const BladeSeen& blade) = nullptr; // told of every blade somebody sees at work (none: nobody asks)
     PileClient* own_piles = nullptr; // the hosting game's own side (none on a dedicated server)
     // ... and what that says, and where the game is.
     bool from_own(const PileMail& m)
@@ -353,7 +365,7 @@ public:
     // A message from a peer.
     void receive(uint64_t peer, const uint8_t* m, size_t size, uint64_t now_ms)
     {
-        now_ms_ = now_ms;
+        now_ms_ = now_ms, store_.from = peer;
         Header h;
         if (!read(m, size, h)) return ++counts_.dropped, void();
         ++counts_.in, counts_.bytes_in += size;
@@ -392,6 +404,14 @@ public:
             return;
         }
         if (h.kind == Kind::press) return take_press(peer, p, h, payload, n);
+        if (h.kind == Kind::who) {
+            if (n % sizeof(BladeSeen) || n / sizeof(BladeSeen) > kMostWho) return ++counts_.refused, void();
+            for (size_t i = 0; on_who && i < n; i += sizeof(BladeSeen)) {
+                BladeSeen b;
+                std::memcpy(&b, payload + i, sizeof b), on_who(b);
+            }
+            return;
+        }
         if (h.kind == Kind::heap || h.kind == Kind::ask) return take_piles(peer, p, h, payload, n);
         if (h.kind == Kind::area) {
             if (n || !p.packs || !tile_in_reach(h.x, h.z)) return ++counts_.refused, void();
@@ -442,7 +462,7 @@ public:
     // players near in messages that each have a version of their own (who misses one notices).
     void pressed(int32_t x, int32_t z, const uint8_t* cells, uint64_t now_ms)
     {
-        now_ms_ = std::max(now_ms_, now_ms);
+        now_ms_ = std::max(now_ms_, now_ms), store_.from = 0;
         std::vector<uint8_t> now(kBytes, 0);
         uint32_t before = 0;
         store_.get(x, z, now.data(), &before);
@@ -815,7 +835,7 @@ private:
     void send_snow(uint64_t peer, Peer& p)
     {
         Header h;
-        h.kind = Kind::snow, h.session = session_, h.filled = store_.filled(), h.spare = offers ? kPacks | (piles_too ? kPiles : 0) : 0;
+        h.kind = Kind::snow, h.session = session_, h.filled = store_.filled(), h.spare = (offers ? kPacks | (piles_too ? kPiles : 0) : 0) | (on_who ? kWho : 0);
         std::vector<uint8_t> s;
         put_snow(s, snow_);
         queue(peer, p, message(h, s.data(), s.size()));
@@ -952,7 +972,7 @@ public:
                 received_.restart(), sent_.clear(), unsure_.clear(), versions_.clear(), arriving_.clear();
                 wides_.clear(), got_.clear(), got_wide_.clear(), area_ms_ = 0;
                 out_.clear(); // (meant for the old one)
-                packs_ = takes_piles_ = false, out_.rate(kPlayerRate);
+                packs_ = takes_piles_ = asks_who_ = false, out_.rate(kPlayerRate);
                 piles.start_over();
                 ++changes_;
             } else if (s.thaws != snow_.thaws) { // it all melted: the tracks too, everywhere
@@ -964,7 +984,7 @@ public:
             snow_ = s;
             received_.set_filled(h.filled);
             if (offers && (h.spare & kPacks) && !packs_) packs_ = true, out_.rate(kPackRate);
-            takes_piles_ = packs_ && piles_too && (h.spare & kPiles);
+            takes_piles_ = packs_ && piles_too && (h.spare & kPiles), asks_who_ = h.spare & kWho;
             return;
         }
         if (!session_ || h.session != session_) return ++counts_.refused, void();
@@ -1124,6 +1144,17 @@ public:
             if (payload.size() / 12 == Host::kMostWant) flush();
         }
         flush();
+    }
+    // The host wants to know whose blades are at work, and: these are.
+    bool asks_who() const { return session_ && asks_who_; }
+    void at_work(const std::vector<BladeSeen>& blades)
+    {
+        if (!asks_who() || blades.empty()) return;
+        std::vector<uint8_t> all(sizeof(BladeSeen) * std::min(blades.size(), kMostWho));
+        std::memcpy(all.data(), blades.data(), all.size());
+        Header h;
+        h.kind = Kind::who, h.session = session_;
+        out_.push(message(h, all.data(), all.size()));
     }
     // Every frame or tick: hello until joined (and every 30 s after; at once when there is snow to tell of again, it starts or
     // stops snowing, or the last of the snow is gone), recent tiles again, paced sending.
@@ -1301,7 +1332,7 @@ private:
     bool telling_ = false;
     int said_ = 0; // what the last hello said: nothing, or whether it snows and snow lies
     // With a host that packs.
-    bool packs_ = false, takes_piles_ = false, placed_ = false, moved_ = false;
+    bool packs_ = false, takes_piles_ = false, asks_who_ = false, placed_ = false, moved_ = false;
     int32_t x_ = 0, z_ = 0;
     uint64_t area_ms_ = 0, got_ms_ = 0;
     Joining joining_;

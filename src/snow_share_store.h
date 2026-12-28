@@ -59,6 +59,10 @@ public:
         uint64_t touched = 0;       // a running count: what was touched longest ago goes first
     };
 
+    // Told of every tile that goes up: whoever sent that (`from`, set before), its cells before and after, both as of now (none: nobody asks).
+    void (*rose)(uint64_t from, int32_t x, int32_t z, const uint8_t* before, const uint8_t* after) = nullptr;
+    uint64_t from = 0;
+
     // Snow fallen into every track since the start (1/255 steps). Only goes up.
     void set_filled(uint64_t filled) { filled_ = std::max(filled_, filled); }
     uint64_t filled() const { return filled_; }
@@ -79,6 +83,7 @@ public:
             if (it != tiles_.end()) it->second.touched = ++clock_;
             return true;
         }
+        if (rose) rose(from, x, z, before.data(), tile.data());
         store(tile_key(x, z), tile.data(), 1);
         if (went_up) *went_up = true;
         return true;
@@ -104,9 +109,11 @@ public:
         std::vector<uint8_t> tile(kBytes, 0);
         const auto it = tiles_.find(tile_key(x, z));
         if (it != tiles_.end()) load(it->second, tile.data()), it->second.touched = ++clock_;
+        const std::vector<uint8_t> before = rose ? tile : std::vector<uint8_t>{};
         bool up = false;
         for (size_t i = 0; i < kBytes; ++i) up |= cells[i] > tile[i], tile[i] = std::max(tile[i], cells[i]);
         if (!up) return false;
+        if (rose) rose(from, x, z, before.data(), tile.data());
         store(tile_key(x, z), tile.data(), steps);
         return true;
     }
@@ -252,6 +259,7 @@ public:
     {
         Store fresh(most_);
         if (!fresh.add_from(data, size, 0)) return false;
+        fresh.rose = rose, fresh.from = from;
         *this = std::move(fresh);
         return true;
     }
