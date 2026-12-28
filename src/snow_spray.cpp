@@ -2,6 +2,7 @@
 #include "snow_spray.h"
 
 #include "snow_gl.h"
+#include "snow_marks.h"
 #include "snow_clods.h"
 #include "snow_pile_shaders.h"
 #include "snow_shaders.h"
@@ -354,7 +355,7 @@ void main() {
     gl_Position = c0 + vp3 * vec4(at[which].xyz + a * k.x * (axle[which].w + 0.06) + e1 * k.y * r + e2 * k.z * r, 0.0);
 }
 )";
-constexpr const char* kTyreFragment = "#version 330 core\n" XMAS_DISTANCE R"(
+constexpr const char* kTyreFragment = "#version 330 core\n" XMAS_DISTANCE XMAS_MARKS R"(
 flat in int which;
 out vec4 out_color;
 uniform sampler2D scene_depth, surface_normal, noise_tex;
@@ -374,7 +375,7 @@ void main() {
     if (abs(along) > half_width + 0.03 || r > R * 1.06 || packed_ <= 0.0) discard;
     float turn = atan(dot(q, e2), dot(q, e1)) - more[which].x, round_ = turn * R;
     vec4 nl = texelFetch(surface_normal, ivec2(gl_FragCoord.xy), 0);
-    if (nl.a < 0.988 || nl.a > 0.9985) discard;                        // (marked while it was drawn: a vehicle; not the ground it stands on)
+    if (!marked_wheel(nl.a)) discard;                                  // (not the ground it stands on, nor blocks it turns into)
     vec3 n = normalize(nl.xyz);
     float face = smoothstep(0.55, 0.85, abs(dot(n, a)));              // the side of the wheel, else its tread
     vec2 tread = vec2(round_, along) * 1.3, side = q.xy * 0.0 + vec2(cos(turn), sin(turn)) * r * 1.25;
@@ -389,6 +390,53 @@ void main() {
     vec3 snow = mix(vec3(0.70, 0.74, 0.80), vec3(0.88, 0.90, 0.93), uneven);
     if (cover <= 0.004) discard;
     out_color = vec4(snow * cover, cover);
+}
+)";
+
+// Snow on a track's links: a box around each, and what is seen in it and was marked. Caked where the links meet, on the plate between, thin on the
+// edges that carry; the same on all of them (LinkPose).
+constexpr const char* kLinkVertex = R"(#version 330 core
+uniform vec4 c0;
+uniform mat4 vp3;
+uniform vec4 mid[32], ax[32], ay[32], az[32]; // middle, packed; axis, half as long
+flat out int which;
+void main() {
+    which = gl_InstanceID;
+    const int faces[36] = int[36](0,1,3, 0,3,2, 4,6,7, 4,7,5, 0,4,5, 0,5,1, 2,3,7, 2,7,6, 0,2,6, 0,6,4, 1,5,7, 1,7,3);
+    int c = faces[gl_VertexID];
+    vec3 k = vec3(c & 1, (c >> 1) & 1, c >> 2) * 2.0 - 1.0;
+    gl_Position = c0 + vp3 * vec4(mid[which].xyz + ax[which].xyz * k.x * (ax[which].w + 0.01) + ay[which].xyz * k.y * (ay[which].w + 0.01) + az[which].xyz * k.z * (az[which].w + 0.01), 0.0);
+}
+)";
+constexpr const char* kLinkFragment = "#version 330 core\n" XMAS_DISTANCE XMAS_MARKS R"(
+flat in int which;
+out vec4 out_color;
+uniform sampler2D scene_depth, surface_normal, noise_tex;
+uniform vec3 rays[3];
+uniform vec3 row3;
+uniform vec2 viewport;
+uniform vec4 mid[32], ax[32], ay[32], az[32];
+void main() {
+    float depth = texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0).r;
+    if (depth >= 0.9999) discard;
+    vec4 nl = texelFetch(surface_normal, ivec2(gl_FragCoord.xy), 0);
+    if (!marked_link(nl.a)) discard;
+    vec2 ndc = gl_FragCoord.xy / viewport * 2.0 - 1.0;
+    vec3 dir = normalize(rays[0] * ndc.x + rays[1] * ndc.y + rays[2]), rel = dir * distance_along(depth, dir, dot(row3, dir)) - mid[which].xyz;
+    vec3 half_ = vec3(ax[which].w, ay[which].w, az[which].w), p = vec3(dot(rel, ax[which].xyz), dot(rel, ay[which].xyz), dot(rel, az[which].xyz)), q = p / half_;
+    if (any(greaterThan(abs(p), half_ + 0.008))) discard;
+    vec3 n = normalize(nl.xyz), side = vec3(dot(n, ax[which].xyz), dot(n, ay[which].xyz), dot(n, az[which].xyz));
+    float packed_ = mid[which].w, size = half_.y;
+    vec2 where = abs(side.z) > 0.6 ? p.xy : abs(side.x) > 0.6 ? p.zy + 0.37 : p.xz + 0.71;
+    float uneven = texture(noise_tex, where * 1.7 + size).r * 0.60 + texture(noise_tex, where * 6.1 + 0.31).g * 0.40;
+    float ends = smoothstep(0.45, 0.95, abs(q.x)), rim = smoothstep(0.86, 1.0, abs(q.y));
+    float deep = side.z < -0.6 ? 0.50 + 0.50 * ends - 0.35 * rim      // the side it stands on
+               : side.z > 0.6 ? 0.42 + 0.45 * smoothstep(0.35, 0.8, abs(q.y)) // inside: the wheels run along its middle
+               : 0.55 + 0.35 * ends;                                  // its edges
+    deep -= 0.55 * smoothstep(0.05, 0.20, q.z) + 0.22 * smoothstep(0.90, 1.0, max(abs(q.x), abs(q.y))); // (its tooth and its outermost edges are rubbed clean)
+    float cover = smoothstep(1.06 - packed_ * 0.70, 1.36 - packed_ * 0.66, uneven * 0.66 + deep * 0.78) * 0.95;
+    if (cover <= 0.004) discard;
+    out_color = vec4(mix(vec3(0.70, 0.74, 0.80), vec3(0.88, 0.90, 0.93), uneven) * cover, cover);
 }
 )";
 } // namespace
@@ -412,6 +460,7 @@ bool Spray::init()
     init_ = true;
     spray_ = Renderer::link(kSprayVertex, kSprayFragment, "thrown snow", log_);
     tyre_ = Renderer::link(kTyreVertex, kTyreFragment, "snow in the tyres", log_);
+    link_ = Renderer::link(kLinkVertex, kLinkFragment, "snow on a tank's tracks", log_);
     over_ = Renderer::link(kFullVertex, kOverFragment, "powder over the picture", log_);
     pile_ = Renderer::link(kPileVertex, kPileFragment, "snow before a blade", log_);
     pile_shade_ = Renderer::link(kPileShadeVertex, XMAS_SHADE_IN "in float left;\nvoid main() { shade(left); }\n", "the shade before a blade", log_);
@@ -437,7 +486,7 @@ bool Spray::init()
     glTexParameteri(TEXTURE_2D, TEXTURE_WRAP_S, REPEAT);
     glTexParameteri(TEXTURE_2D, TEXTURE_WRAP_T, REPEAT);
     glBindTexture(TEXTURE_2D, 0);
-    return ready_ = spray_ && tyre_ && pile_ && pile_clods_ && pile_shade_ && rows_ && over_ && small_fb_ && vao_ && events_;
+    return ready_ = spray_ && tyre_ && link_ && pile_ && pile_clods_ && pile_shade_ && rows_ && over_ && small_fb_ && vao_ && events_;
 }
 
 void Spray::draw(unsigned framebuffer, const Frame& f, const Look& look, V3 eye, const std::vector<SprayEvent>& all, const SprayStyle& s, V3 wind, unsigned noise, unsigned depth)
@@ -675,6 +724,44 @@ void Spray::wheels(const Frame& f, V3 eye, const std::vector<WheelPose>& all, un
     glBlendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ZERO, ONE);
     glBindVertexArray(vao_);
     glDrawArraysInstanced(TRIANGLES, 0, 36, n);
+    glDisable(CULL_FACE);
+    glBindVertexArray(0);
+    glUseProgram(0);
+}
+
+void Spray::links(const Frame& f, V3 eye, const std::vector<LinkPose>& all, unsigned noise, unsigned depth, unsigned normal)
+{
+    if (all.empty() || !init()) return;
+    const GLuint p = link_;
+    glUseProgram(p);
+    const GLuint in[3] = {depth, normal, noise};
+    const char* const names[3] = {"scene_depth", "surface_normal", "noise_tex"};
+    for (int i = 0; i < 3; ++i) glActiveTexture(TEXTURE0 + i), glBindTexture(TEXTURE_2D, in[i]), glUniform1i(u(p, names[i]), i);
+    glUniform4fv(u(p, "c0"), 1, f.c0);
+    glUniformMatrix4fv(u(p, "vp3"), 1, 0, f.vp3);
+    glUniform3fv(u(p, "rays"), 3, f.rays);
+    glUniform3fv(u(p, "row3"), 1, f.row3);
+    glUniform2f(u(p, "viewport"), float(f.width), float(f.height));
+    set_distance(p, f);
+    glDisable(DEPTH_TEST);
+    glEnable(CULL_FACE);
+    glEnable(BLEND);
+    glBlendEquationSeparate(FUNC_ADD, FUNC_ADD);
+    glBlendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ZERO, ONE);
+    glBindVertexArray(vao_);
+    const char* const rows[4] = {"mid", "ax", "ay", "az"};
+    for (size_t from = 0; from < std::min(all.size(), kMostLinks); from += 32) {
+        const int n = int(std::min<size_t>(std::min(all.size(), kMostLinks) - from, 32));
+        float row[4][32 * 4];
+        for (int i = 0; i < n; ++i) {
+            const LinkPose& l = all[from + size_t(i)];
+            const V3 v[4] = {l.middle - eye, l.x, l.y, l.z};
+            const float w[4] = {l.packed, l.half[0], l.half[1], l.half[2]};
+            for (int k = 0; k < 4; ++k) row[k][i * 4] = float(v[k].x), row[k][i * 4 + 1] = float(v[k].y), row[k][i * 4 + 2] = float(v[k].z), row[k][i * 4 + 3] = w[k];
+        }
+        for (int k = 0; k < 4; ++k) glUniform4fv(u(p, rows[k]), n, row[k]);
+        glDrawArraysInstanced(TRIANGLES, 0, 36, n);
+    }
     glDisable(CULL_FACE);
     glBindVertexArray(0);
     glUseProgram(0);

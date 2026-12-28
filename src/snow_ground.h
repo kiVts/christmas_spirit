@@ -76,6 +76,7 @@ public:
     // Told by whoever looks at shapes (snow_gather.h). part: State::part; 0: all of this mesh.
     void set_glides(const MeshDraw& d, uint32_t part, bool glides);
     void set_works(const MeshDraw& d, uint32_t part, bool works, bool thin = false);
+    void set_link(const MeshDraw& d); // a link of a tank's track: presses the snow as a wheel does, however it goes (towed, or sliding with its tracks locked)
     void later(double dt) { since_ += dt; } // a frame in which sort() isn't asked
     int take_shifts() { return std::exchange(shifts_, 0); }
     // For the log: what has just been told to be a wheel or something that scrapes.
@@ -115,7 +116,7 @@ private:
         mutable size_t asked = 0; // (where state() found the last one)
         bool rolling = false;     // just now
         bool stepped = false, drifted = false, watched = false;
-        bool mover = false, roller = false;
+        bool mover = false, roller = false, link = false;
         bool by_word = false, said_far = false; // a mover because the game said so; said to have gone some way just now
         int stood = 0;            // frames in which it was said to go some way and was where it had been
     };
@@ -241,6 +242,7 @@ public:
     Movers::State state(const MeshDraw& d, const V3* at = nullptr) const { return movers_.state(d, at); }
     void set_glides(const MeshDraw& d, uint32_t part, bool glides) { movers_.set_glides(d, part, glides); }
     void set_works(const MeshDraw& d, uint32_t part, bool works, bool thin = false) { movers_.set_works(d, part, works, thin); }
+    void set_link(const MeshDraw& d) { movers_.set_link(d); }
     // A few times a second, right after frame(), with its draws and offset. Never waits: the heights are a moment old.
     void report(const std::vector<MeshDraw>& draws, V3 offset, V3 eye, TrackReport& out);
     struct Around { size_t meshes = 0, movers = 0, wheels = 0, scraping = 0; };
@@ -263,6 +265,11 @@ public:
         std::vector<uint8_t> cells; // share::kBytes: pressed, ridge (at this map's snow count)
     };
     void take_pressed(std::vector<PressedTile>& out);
+    // What was pressed here until now is handed over as well (this game was alone, and hosts others from now on): around the camera as it is,
+    // farther away as the wide tracks have it, the nearest first, some a second.
+    void share_all();
+    // The shared tiles come from somewhere else from now on, with versions of their own: each goes in again.
+    void share_anew();
     // Whether cells of `version` still have to go into the sharp or the wide tracks here (the tile is in reach of one and
     // what is there is another version, or the map moved over it since).
     bool wants_shared(int32_t x, int32_t z, uint32_t version) const;
@@ -287,6 +294,7 @@ public:
     // new came in, nothing new is wanted.
     uint64_t share_epoch() const { return share_epoch_; }
     unsigned own_tracks() const { return own_; }                       // (for the checks)
+    bool sharing_all() const { return all_due_ || all_look_ || !all_.empty(); } // (as well: share_all() isn't done yet)
     size_t shared_counts(size_t& reads, size_t& dirty) const { reads = reads_.size(), dirty = dirty_.size(); return sharp_put_.size() + wide_put_.size(); }
 
     // Any thread: whether there is snow under someone's feet at this place (world; heights from the last second or so).
@@ -336,6 +344,7 @@ private:
     void forget_sharp(long long old_cx, long long old_cz, bool all);
     void forget_wide(long long x, long long z);
     void forget_shared();
+    void tell_more(std::vector<PressedTile>& out);
     void follow_distant(V3 eye);
     void add_distant(const uint8_t* cells, int n, long long a, long long b); // n x n cells from (a, b) on, in its cells
     // Water and warmth: what was poured spreads, runs downhill, melts snow into the tracks as it goes, and dries.
@@ -392,6 +401,8 @@ private:
         bool used = false, pressed = false;
     };
     Slot slots_[kTiles][kTiles];
+    struct FromSlot { long long x, z; int at[2]; }; // a tile and where it is in the wide tracks
+    void keep_slots(const std::vector<FromSlot>& tiles); // on their way into the store
     long long tile_x_ = 0, tile_z_ = 0;
     bool tiles_valid_ = false;
     uint64_t filled_ = 0;             // in 1/255, since the start
@@ -466,6 +477,11 @@ private:
     unsigned own_ = 0;  // the sharp tracks pressed here, as tracks_ (filled in as it, emptied where the map moves on): what is sent
     bool own_attached_ = false; // own_ is fb_'s second colour attachment now (target() takes it off)
     double share_clock_ = 0;
+    // For share_all(): asked for; the tiles still to be handed over (the nearest last), once all is in the store; where the sharp map was then.
+    bool all_due_ = false, all_look_ = false;
+    std::vector<std::pair<int32_t, int32_t>> all_;
+    long long all_x_ = 0, all_z_ = 0;
+    double all_at_ = 0;
     uint64_t share_epoch_ = 0;
     // What the tracks were last pressed from. The press only ever deepens (a maximum), so pressing again from the same
     // movers, ground and depth of snow changes nothing: then it is left out.

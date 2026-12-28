@@ -5,6 +5,7 @@
 // world. The air pass (kGlowFragment at a quarter of the size, kVeilFragment at an eighth, kAirFragment at full size) runs on the lit image, under the
 // flakes.
 #pragma once
+#include "snow_marks.h"
 #include "snow_ground.h"
 #include "snow_shaders.h"
 
@@ -59,7 +60,7 @@ void main() {
 }
 )";
 
-constexpr const char* kSettleFragment = XMAS_MAP XMAS_DEPTH XMAS_SURFACE R"(
+constexpr const char* kSettleFragment = XMAS_MARKS XMAS_MAP XMAS_DEPTH XMAS_SURFACE R"(
 in vec3 ray;
 layout(location = 0) out vec4 out_color;   // over the surface colour, premultiplied
 layout(location = 1) out vec4 out_tilt;    // what to add to the normal (see kTiltFragment)
@@ -109,7 +110,7 @@ void main() {
     vec4 nl = READ(surface_normal);
     float dark = under();                                      // (here, with the other surfaces: later on it is slower)
     if (nl.a < 0.25) discard;                                  // lamps, screens, particles: not lit, no snow
-    if (nl.a > 0.988 && nl.a < 0.9985) discard;                // marked while it was drawn: a vehicle
+    if (marked(nl.a)) discard;                                 // marked while it was drawn: a vehicle
     vec3 n = normalize(nl.xyz);
     if (!(n.y > 0.5)) discard;
     vec3 dir = normalize(ray);

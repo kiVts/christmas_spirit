@@ -107,27 +107,42 @@ void block(int n) {
 }
 // The ground's height as the snow map has it, evenly between its places: a corner of ours lies just between four of them, and by which one is
 // nearest it would be another every frame (on a slope that is centimetres: thin snow blinks). At an edge: the one that is nearest to y.
-float map_ground_at(vec2 uv, float y) {
-    vec2 t = uv * vec2(textureSize(map_ground, 0)) - 0.5, f = fract(t);
+float height_in(sampler2D map, float top, float across, vec2 uv, float y) { // across: one of its places, metres
+    vec2 t = floor((uv * vec2(textureSize(map, 0)) - 0.5) * 32.0 + 0.5) / 32.0, f = fract(t); // (corners lie just on its places' borders: the same side of them in every frame)
     ivec2 c = ivec2(floor(t));
-    vec4 g = vec4(texelFetch(map_ground, c, 0).r, texelFetch(map_ground, c + ivec2(1, 0), 0).r, texelFetch(map_ground, c + ivec2(0, 1), 0).r, texelFetch(map_ground, c + ivec2(1, 1), 0).r);
-    g = mix(map_heights.x - g * MAP_RANGE, vec4(-1e5), greaterThanEqual(g, vec4(1.0)));
-    if (max(max(g.x, g.y), max(g.z, g.w)) - min(min(g.x, g.y), min(g.z, g.w)) < 0.30) return mix(mix(g.x, g.y, f.x), mix(g.z, g.w, f.x), f.y);
+    vec4 g = vec4(texelFetch(map, c, 0).r, texelFetch(map, c + ivec2(1, 0), 0).r, texelFetch(map, c + ivec2(0, 1), 0).r, texelFetch(map, c + ivec2(1, 1), 0).r);
+    g = mix(top - g * MAP_RANGE, vec4(-1e5), greaterThanEqual(g, vec4(1.0)));
+    if (max(max(g.x, g.y), max(g.z, g.w)) - min(min(g.x, g.y), min(g.z, g.w)) < 0.22) return mix(mix(g.x, g.y, f.x), mix(g.z, g.w, f.x), f.y);
     vec4 d = abs(g - y);
     float least = min(min(d.x, d.y), min(d.z, d.w));
-    return d.x == least ? g.x : d.y == least ? g.y : d.z == least ? g.z : g.w;
+    int k = d.x == least ? 0 : d.y == least ? 1 : d.z == least ? 2 : 3;
+    // Half way up the face of a wall (steeper than 72 degrees, higher on one side and lower on the other): nothing lies there.
+    c += ivec2(k & 1, k >> 1);
+    vec4 round_ = top - MAP_RANGE * vec4(texelFetch(map, c + ivec2(1, 0), 0).r, texelFetch(map, c - ivec2(1, 0), 0).r, texelFetch(map, c + ivec2(0, 1), 0).r, texelFetch(map, c - ivec2(0, 1), 0).r) - g[k];
+    vec2 steep = abs(round_.xz - round_.yw);
+    if ((round_.x * round_.y < 0.0 && steep.x > 6.0 * across && min(abs(round_.x), abs(round_.y)) > across) || (round_.z * round_.w < 0.0 && steep.y > 6.0 * across && min(abs(round_.z), abs(round_.w)) > across)) return -1e6;
+    return g[k];
 }
+float bottom;                        // the ground there, as it was found for the last point asked for
 bool under;                          // ... what the map has there is well above it: a roof, or it is in the ground
 bool held;                           // the last point asked for has ground under it (else it is beyond an edge: nothing lies there)
+bool seen;                           // ... and lies on the ground as the map has it: else there is only what the tile noted (beyond the map, under a roof)
 vec3 on_ground(vec2 cell, float over) { // over: the ground's height there, over the tile's level
-    held = true, under = false;
+    held = true, under = false, seen = false;
     vec3 p = vec3(b0.x + cell.x * metres, b0.y + over, b0.z + cell.y * metres);
+    bottom = p.y;
     // On the ground as the snow map has it, where that is this ground (not a roof over it).
     vec2 uv = map_uv(p);
     if (use_map != 0 && all(greaterThan(uv, vec2(0.01))) && all(lessThan(uv, vec2(0.99)))) {
-        float g = map_ground_at(uv, p.y);
-        if (g < p.y + 0.35 && g > p.y - 0.5) p.y = g;
+        float g = height_in(map_ground, map_heights.x, 0.035, uv, p.y);
+        if (g < p.y + 0.35 && g > p.y - 0.5) p.y = bottom = g, seen = true;
         else held = p.y - g < 0.5, under = held;
+    } else if (use_far != 0) {       // farther off: nothing hangs over the ground there either, by the coarse map (28 cm a place; as far as piles are drawn)
+        uv = map_far_eye.xy + p.xz / 286.72;
+        if (all(greaterThan(uv, vec2(0.004))) && all(lessThan(uv, vec2(0.996)))) {
+            float g = height_in(map_far, map_far_eye.z, 0.28, uv, p.y);
+            held = g > -9e5 && (g < -9e4 || p.y - g < 0.8); // (nothing known there: as noted)
+        }
     }
     return p;
 }
@@ -142,6 +157,21 @@ bool on_a_wall(vec2 cell) {
     float x = textureLod(heights, (at + vec2(1.0, 0.0)) / size, 0.0).g - textureLod(heights, (at - vec2(1.0, 0.0)) / size, 0.0).g;
     float z = textureLod(heights, (at + vec2(0.0, 1.0)) / size, 0.0).g - textureLod(heights, (at - vec2(0.0, 1.0)) / size, 0.0).g;
     return max(abs(x), abs(z)) > metres * 5.0;
+}
+// Where the map doesn't tell: whether the noted ground jumps there. A hillside goes on as it does here, to one side at least; a wall doesn't, nor does the seam
+// between two heights one tile noted.
+float noted_at(vec2 t) { return textureLod(heights, clamp(t, slot.xy, slot.zw) / vec2(textureSize(heights, 0)), 0.0).g; }
+bool jumps(vec2 cell) {
+    vec2 at = b1.xy + cell;
+    for (int k = 0; k < 2; ++k) {
+        vec2 on = (k == 0 ? vec2(1.0, 0.0) : vec2(0.0, 1.0)) * (0.28 / metres);
+        float a = noted_at(at - on), b = noted_at(at + on), rise = b - a;
+        if (abs(rise) < 0.38) continue;                      // (over 56 cm)
+        if (abs(rise) > 1.20) return true;
+        float a2 = noted_at(at - on * 3.0), b2 = noted_at(at + on * 3.0), before = (a - a2) / rise, after = (b2 - b) / rise; // (a hillside: twice as far, to one side)
+        if ((before < 0.55 || (a2 - noted_at(at - on * 5.0)) / rise < 0.45) && (after < 0.55 || (noted_at(at + on * 5.0) - b2) / rise < 0.45)) return true;
+    }
+    return false;
 }
 vec3 surface(vec2 cell, out float high) {
     vec3 p = ground_point(cell, high);
@@ -165,12 +195,15 @@ constexpr const char* kVertex = R"(
 uniform int across;
 out float gl_ClipDistance[1];        // squares with nothing on them and beside them aren't drawn
 const float kNowhere = -1e5;         // (nor anything of the way to a corner without ground under it)
-// The next corner. Without ground under it: as high as this one (y). lip: the ground of one that has some; torn: how far from this one's height.
+// The next corner. Without ground under it: as high as this one (y). lip: the ground of one that has some; torn: how far its ground is from this one's height.
 bool open = false;                   // one of them has none
+float lowest;                        // this one's ground
+float snows = 0.0;                   // how much lies on them
+float least_ = 1e9, most_ = -1e9;     // ... and between which heights that of the corners around it lies
 vec3 beside(vec2 cell, float y, out float high, inout float lip, inout float torn) {
     vec3 p = surface(cell, high);
-    if (held && !under) lip = max(lip, p.y - high);
-    if (held) torn = max(torn, abs(p.y - y));
+    if (held && !under) lip = max(lip, p.y - high), snows = max(snows, high);
+    if (held) torn = max(torn, abs(bottom - lowest)), least_ = min(least_, bottom), most_ = max(most_, bottom);
     else p.y = y, open = true;
     return p;
 }
@@ -181,21 +214,23 @@ void main() {
     gl_ClipDistance[0] = around > 0.0 ? 1.0 : -1.0;
     if (around <= 0.0) {             // (half of the square between it and one with snow is drawn: it goes into the ground, on a hill too)
         stuff = normal = vec3(0.0), hollow = 0.0, light = vec2(1.0);
-        vec3 p = on_ground(cell, textureLod(heights, at / vec2(textureSize(heights, 0)), 0.0).g);
-        if (!held) gl_ClipDistance[0] = kNowhere;
+        vec3 p = on_ground(cell, smoothly(at).y);           // (as the next corner sees it: at an edge the two agree which side it is on)
+        if (!held || under || (!seen && jumps(cell))) gl_ClipDistance[0] = kNowhere; // (under: in a hill it would come out of its face)
         done(p - vec3(0.0, 0.1, 0.0), vec2(1.0, 0.0));
         return;
     }
     float h, hx0, hx1, hz0, hz1;
     vec3 p = surface(cell, h);
-    bool here = held, roofed = under;
+    bool here = held, roofed = under, noted = !seen;
+    lowest = bottom;
     float e = across > 16 ? 0.5 : 1.0, lip = -1e9, torn = 0.0;
     vec3 x = beside(cell + vec2(e, 0.0), p.y, hx1, lip, torn) - beside(cell - vec2(e, 0.0), p.y, hx0, lip, torn);
     vec3 z = beside(cell + vec2(0.0, e), p.y, hz1, lip, torn) - beside(cell - vec2(0.0, e), p.y, hz0, lip, torn);
     if (!here) {                     // over the edge: down along it a hand's breadth, and no farther (none where the tile's own ground goes from one height to another)
-        gl_ClipDistance[0] = abs(lip - p.y + h) < 0.6 ? 1.0 : kNowhere;
-        p.y = min(p.y - h, lip) - 0.10;
-    } else if (torn > 0.5 || (roofed && (open || torn > 0.15))) gl_ClipDistance[0] = kNowhere; // (the next one lies at the foot of a wall or on top of it, or this one in it)
+        gl_ClipDistance[0] = snows > 0.015 && lip - p.y + h < 0.25 && lip - p.y + h > -0.06 && most_ - least_ < 0.10 + 4.0 * e * metres ? 1.0 : kNowhere; // (it hangs from what is above it, never from a step's foot)
+        p.y = max(lip, p.y - h - 1.0) - 0.10;        // (none beside it: not to the middle of the earth, a sliver of the way there was seen)
+    } else if (torn > 0.08 + 2.0 * e * metres || (roofed && (open || torn > 0.15))) gl_ClipDistance[0] = kNowhere; // (the next one lies at the foot of a wall or on top of it, or this one in it)
+    if (noted && jumps(cell)) gl_ClipDistance[0] = kNowhere;
     normal = normalize(cross(z, x));
     hollow = 0.18 + lump(p + world) * 0.62 + lump((p + world).zxy * 2.0) * 0.20 - (hx0 + hx1 + hz0 + hz1 - 4.0 * h) * 6.0;
     stuff = p + world, light = light_at(at, h);
@@ -232,7 +267,7 @@ void main() {
     if (high <= 0.03) size *= mix(0.55, 1.0, smoothstep(0.04, 0.22, beside));
     size = min(size, 0.02 + max(high, beside) * 0.35);
     vec3 p = high > 0.03 ? surface(cell, unused) : ground_point(cell, unused), n, me = clod(of, gl_VertexID, finer != 0, turned_(of), n);
-    if (!held || on_a_wall(cell)) return;
+    if (!held || on_a_wall(cell) || (!seen && jumps(cell))) return;
     normal = n, stuff = me * size + of * 0.37, light = light_at(b1.xy + cell, high + size * (0.6 + me.y));
     hollow = 0.30 + me.y * 0.55;
     done(p + vec3(0.0, high > 0.03 ? 0.02 - size * 0.25 : size * 0.30, 0.0) + me * size * 1.35, vec2(1.0, 0.0));
@@ -265,7 +300,7 @@ void main() {
     vec2 cell = corner_of(16);
     float high;
     vec3 p = ground_point(cell, high);
-    gl_ClipDistance[0] = held && !on_a_wall(cell) ? 1.0 : -1e5;
+    gl_ClipDistance[0] = held && !on_a_wall(cell) && (seen || !jumps(cell)) ? 1.0 : -1e5;
     stuff = normal = vec3(0.0), hollow = 0.0, light = held ? light_at(b1.xy + cell, 0.0) : vec2(1.0);
     done(p + vec3(0.0, 0.01, 0.0), vec2(0.997, 0.03));           // (just before the ground)
 }

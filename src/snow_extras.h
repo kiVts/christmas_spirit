@@ -61,6 +61,11 @@ struct Settled {
     }
     // Joined a game, or it snows there: as much lies as with the host.
     void at_least(double lies) { level = std::fmax(level, lies), fallen = std::fmax(fallen, lies), lay = lay || level > kBare; }
+    // Joined a game where it snows and others have been for a while: as much as they have, not the snow of a world where it always snowed.
+    void as_there(double lies) { level = fallen = lies, lay = level > kBare; }
+    // It snows here, and somebody has this much: so have other places, and here it is on the way (whoever stands where it only
+    // just began to snow sees the ground whiten).
+    void others_have(double lies) { fallen = std::fmax(fallen, lies); }
     void elsewhere() { level = fallen; }
 };
 

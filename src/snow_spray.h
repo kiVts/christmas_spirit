@@ -69,6 +69,14 @@ struct WheelPose {
     float packed = 0.5f;      // how much snow sticks, 0..1
 };
 
+// A link of a tank's track. All links of one track carry the same snow in the same places: the game moves each by half a step and then puts it
+// back where the one before it was, so whatever is a link's own would jump.
+struct LinkPose {
+    V3 middle, x, y, z;       // of its box, world; unit vectors: along the track, across it, inward (where its tooth is)
+    float half[3] = {};       // metres
+    float packed = 0.5f;
+};
+
 // How much snow a wheel carries: more with every metre through snow, first between the lugs, in the end rim and all; bare ground
 // takes it off again.
 struct TyreSnow {
@@ -100,11 +108,14 @@ public:
     void pile(const Frame& f, V3 eye, const std::vector<PileRow>& rows, float rolled, unsigned noise);
     // Snow in the tyres, onto the surfaces' colour (the only draw buffer) before they are lit.
     void wheels(const Frame& f, V3 eye, const std::vector<WheelPose>& wheels, unsigned noise, unsigned depth, unsigned normal);
+    // ... and on the links of a track. (at most kMostLinks: the first of them)
+    static constexpr size_t kMostLinks = 384;
+    void links(const Frame& f, V3 eye, const std::vector<LinkPose>& links, unsigned noise, unsigned depth, unsigned normal);
 
 private:
     Log log_;
     bool init_ = false, ready_ = false;
-    unsigned spray_ = 0, tyre_ = 0, over_ = 0, pile_ = 0, pile_clods_ = 0, pile_shade_ = 0, vao_ = 0, events_ = 0, rows_ = 0, grains_ = 0, small_ = 0, small_fb_ = 0;
+    unsigned spray_ = 0, tyre_ = 0, link_ = 0, over_ = 0, pile_ = 0, pile_clods_ = 0, pile_shade_ = 0, vao_ = 0, events_ = 0, rows_ = 0, grains_ = 0, small_ = 0, small_fb_ = 0;
     int small_w_ = 0, small_h_ = 0;
 };
 

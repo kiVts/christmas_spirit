@@ -124,6 +124,8 @@ public:
     void clear() { tiles_.clear(), bytes_ = 0; }
     size_t count() const { return tiles_.size(); }
     size_t bytes() const { return bytes_; }
+    template <class F>
+    void each(F&& f) const { for (const auto& [k, t] : tiles_) f(int(uint32_t(k >> 32)), int(uint32_t(k))); } // (x, z)
 
 private:
     struct Tile {

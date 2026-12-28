@@ -22,6 +22,7 @@ struct Drawing {
     V3 eye;                   // world
     Piles* piles = nullptr;   // what blades pushed aside
     bool weather = false;     // this place has weather: its snow is told (else nothing)
+    bool arriving = false;    // just come to this world: what lies here isn't known yet, and not told
     double level = 0;         // Settled::level, 0..1
     double snowfall = 0;      // how hard it snows here now, 0..1
 };
@@ -29,6 +30,7 @@ struct Drawing {
 struct HostSays {
     double lying = -1;        // Settled::level (-1: not shared)
     double melt_minutes = 0;  // how long all of it takes to melt there
+    bool falls = false;       // a game hosted elsewhere, and it snows where somebody of the others is: they know how much lies
 };
 // Before GroundMap::frame: sets map.sharing; while shared the host's snow count fills the tracks (refill becomes 0) and the
 // host says when everything melted (the map melts).

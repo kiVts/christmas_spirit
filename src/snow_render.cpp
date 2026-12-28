@@ -111,7 +111,7 @@ bool Renderer::init()
 {
     if (ready_) return true;
     const char* missing = nullptr;
-    if (!gl::load(&missing)) {
+    if (!gl::ready(&missing)) {
         char text[160];
         snprintf(text, sizeof text, "snow: OpenGL entry point %s is missing", missing ? missing : "?");
         log_(text);

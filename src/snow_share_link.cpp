@@ -44,6 +44,7 @@ constexpr double kWantMoved = 20;              // ... and after this many metres
 constexpr int kPutsPerFrame = 2, kWidesPerFrame = 8;
 constexpr int kDistantPerFrame = 6, kDistantFullPerFrame = 1; // into the distant tracks: far forms; full tiles (each has to be made one first)
 constexpr uint64_t kDistantLookMs = 300;
+constexpr uint64_t kJoinsMs = 15000;           // a game that joined: what is pressed until the host answers is kept for it so long
 constexpr size_t kServerStore = 100u << 20;    // a server's store (in files of a few megabytes: Store's parts)
 
 std::mutex g_lock;
@@ -53,7 +54,9 @@ std::unordered_map<uint64_t, swml_peer> g_peers; // by our number for them
 std::unique_ptr<Host> g_host;
 std::unique_ptr<PileClient> g_own_piles;       // a hosting game's own side of the piles
 std::unique_ptr<Client> g_client;
-uint64_t g_client_host = 0;
+uint64_t g_client_host = 0, g_client_ms = 0;    // when it was made
+uint32_t g_clients = 0;                        // how many were made
+bool g_tell_tracks = false;                    // this game was alone and hosts now: its tracks are to be told
 HostSnow g_weather;
 uint64_t g_weather_ms = 0;
 std::atomic<uint32_t> g_in_flight{0};
@@ -68,7 +71,7 @@ bool g_own_told = false;
 // The drawing side's own (render thread, under the lock).
 uint32_t g_applied_session = 0;
 uint64_t g_applied_filled = 0, g_seen_melts = 0, g_want_ms = 0;
-const void* g_seen_client = nullptr;
+uint32_t g_seen_client = 0;                    // g_clients
 uint32_t g_seen_thaws = 0;
 V3 g_want_at;
 long long g_near_x = 1ll << 40, g_near_z = 0;
@@ -430,6 +433,7 @@ void on_task(const swml_event*, void*)
                 g_own_piles->tells_all = true;     // (what was made while this game was alone)
                 g_host->own_piles = g_own_piles.get();
                 g_weather = HostSnow{}, g_weather_ms = now;
+                g_tell_tracks = true;
                 swlog("snow tracks: hosting: the tracks of everyone here are shared");
             }
         } else {
@@ -438,7 +442,7 @@ void on_task(const swml_event*, void*)
             if (g_peers.size() == 1) {
                 const uint64_t host = g_peers.begin()->first;
                 if (!g_client || g_client_host != host) {
-                    g_client = std::make_unique<Client>(host, &send_to), g_client_host = host;
+                    g_client = std::make_unique<Client>(host, &send_to), g_client_host = host, g_client_ms = now, ++g_clients;
                     swlog("snow tracks: in a game hosted elsewhere: asking the host to share tracks");
                 }
             } else if (g_peers.empty() && g_client) {
@@ -530,20 +534,22 @@ void before(GroundMap& map, const Drawing& d, double& refill, HostSays& host)
     ++g_frames;
     g_own = SnowState{float(std::clamp(d.level, 0.0, 1.0)), float(std::clamp(d.snowfall, 0.0, 1.0))};
     g_own_told = d.weather, g_own_ms = now_ms();
-    if (g_client) d.weather ? g_client->report(g_own, g_own_ms) : g_client->report_none();
+    if (g_client) d.weather && !d.arriving ? g_client->report(g_own, g_own_ms) : g_client->report_none();
     const bool client = g_client && g_client->joined();
+    if (g_seen_client != g_clients) g_seen_client = g_clients, g_seen_melts = 0, g_looked_epoch = g_far_epoch = ~0ull, g_far_away.clear(), map.share_anew(); // (its versions begin anew)
     if (!client && !g_host) {
-        map.sharing = false;
+        map.sharing = g_client && now_ms() - g_client_ms < kJoinsMs;
         return;
     }
     map.sharing = true;
+    if (std::exchange(g_tell_tracks, false) && g_host) map.share_all();
     ++g_shared_frames;
     refill = 0; // (the host's count fills them)
     const uint32_t session = client ? g_client->session() : g_host->session();
     const uint64_t filled = client ? g_client->received().filled() : g_host->store().filled();
     if (session != g_applied_session) { // (just joined, or another host: its count starts here)
         g_applied_session = session, g_applied_filled = filled;
-        g_seen_client = g_client.get(), g_seen_melts = g_client ? g_client->melts() : 0;
+        g_seen_melts = g_client ? g_client->melts() : 0;
         g_seen_thaws = g_weather.state().thaws;
         g_want_ms = 0, g_asked.clear();
         g_far_away.clear(), g_far_epoch = ~0ull;
@@ -554,14 +560,13 @@ void before(GroundMap& map, const Drawing& d, double& refill, HostSays& host)
         if (d.piles) d.piles->fall(double(steps));
     }
     if (client) {
-        if (g_seen_client != g_client.get()) g_seen_client = g_client.get(), g_seen_melts = g_client->melts();
         if (g_client->melts() != g_seen_melts) {
             g_seen_melts = g_client->melts();
             map.melt();
             if (d.piles) d.piles->clear();
             swlog("snow tracks: the host says all the snow melted: the tracks went with it");
         }
-        host.lying = g_client->snow().lying, host.melt_minutes = g_client->snow().melt_minutes;
+        host.lying = g_client->snow().lying, host.melt_minutes = g_client->snow().melt_minutes, host.falls = g_client->snow().cover > kFalls;
     } else {
         if (!g_server && g_weather.state().thaws != g_seen_thaws) {
             g_seen_thaws = g_weather.state().thaws;
@@ -573,10 +578,25 @@ void before(GroundMap& map, const Drawing& d, double& refill, HostSays& host)
     }
 }
 
+// Under g_lock. Whether something came since before() that the tracks and piles here have yet to follow (another host's snow, or all of it
+// melted): what they still hold is none of this snow's.
+static bool behind(bool client)
+{
+    if (client) return g_client->session() != g_applied_session || g_client->melts() != g_seen_melts;
+    return g_host && (g_host->session() != g_applied_session || (!g_server && g_weather.state().thaws != g_seen_thaws));
+}
+
 void after(GroundMap& map, const Drawing& d)
 {
     std::vector<GroundMap::PressedTile> pressed;
-    map.take_pressed(pressed);
+    bool shared = false;
+    {
+        std::lock_guard guard(g_lock);
+        const bool client = g_client && g_client->joined();
+        shared = client || g_host;
+        if (shared && behind(client)) return;
+    }
+    if (shared) map.take_pressed(pressed);                       // (not joined yet: they wait)
     struct Put {
         int32_t x, z;
         uint32_t version;
@@ -586,6 +606,7 @@ void after(GroundMap& map, const Drawing& d)
     {
         std::lock_guard guard(g_lock);
         const bool client = g_client && g_client->joined();
+        if (behind(client)) return;
         if (d.piles) {
             // (a hosting game in a world that just changed: its host starts anew in a moment)
             PileClient* mine = client ? (g_client->takes_piles() ? &g_client->piles : nullptr) : g_host && !g_world_changed ? g_own_piles.get() : nullptr;
@@ -633,9 +654,18 @@ void after(GroundMap& map, const Drawing& d)
         // Far away: the far forms of all that lies beyond the wide tracks.
         if (const uint32_t newest_wide = client ? g_client->newest_wide() : 0; g_far_away.empty() && now_ms() - g_far_ms >= kDistantLookMs &&
             (map.distant_epoch() != g_far_epoch || source.newest() != g_far_newest || newest_wide != g_far_wide || &source != g_far_source || ex != g_far_x || ez != g_far_z)) {
+            // (the full tile that is here may be from when this game was there last: what came of it since is in its far form)
+            const bool only_tiles = map.distant_epoch() == g_far_epoch && newest_wide == g_far_wide && &source == g_far_source && ex == g_far_x && ez == g_far_z;
             g_far_ms = now_ms(), g_far_epoch = map.distant_epoch(), g_far_newest = source.newest(), g_far_wide = newest_wide, g_far_source = &source, g_far_x = ex, g_far_z = ez;
-            source.each([&](int32_t x, int32_t z, uint32_t v) { if (map.wants_distant(x, z, v * 2 + 1)) g_far_away.push_back({x, z, v * 2 + 1, true}); });
-            if (client) g_client->each_wide([&](int32_t x, int32_t z, uint32_t n) { if (!source.version(x, z) && map.wants_distant(x, z, n * 2)) g_far_away.push_back({x, z, n * 2, false}); });
+            source.each([&](int32_t x, int32_t z, uint32_t v) {
+                if (client) v = g_client->far_number(x, z);
+                if (map.wants_distant(x, z, v)) g_far_away.push_back({x, z, v, true});
+            });
+            if (client && !only_tiles)
+                g_client->each_wide([&](int32_t x, int32_t z, uint32_t) {
+                    if (source.version(x, z)) return;
+                    if (const uint32_t v = g_client->far_number(x, z); map.wants_distant(x, z, v)) g_far_away.push_back({x, z, v, false});
+                });
             const auto away = [&](const FarAway& f) { return std::max(std::llabs(f.x - ex), std::llabs(f.z - ez)); };
             std::sort(g_far_away.begin(), g_far_away.end(), [&](const FarAway& a, const FarAway& b) { return away(a) > away(b); });
         }
@@ -644,11 +674,13 @@ void after(GroundMap& map, const Drawing& d)
             if (f.full && fulls-- <= 0) break;
             g_far_away.pop_back();
             Put p{f.x, f.z, f.version, std::vector<uint8_t>(kWideBytes)};
-            if (f.full) {
+            if (client) {
+                if (!g_client->far_look(f.x, f.z, p.cells.data())) continue;
+            } else {
                 std::vector<uint8_t> cells(kBytes);
                 if (!source.get(f.x, f.z, cells.data())) continue;
                 wide_of(cells.data(), p.cells.data());
-            } else if (!client || !g_client->wide(f.x, f.z, p.cells.data())) continue;
+            }
             distant.push_back(std::move(p));
         }
         // A host that packs only has to know where this game is. An older one: ask for the tiles around (and follow them).

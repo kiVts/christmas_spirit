@@ -134,6 +134,43 @@ inline bool wheel_shape(const MeshShape& s, V3 axis, WheelShape& w)
     return w.half_width < w.radius * 2.5;
 }
 
+// A link of a tank's track: the game has five, each of a size of its own (its own space: along the track, across it, inward).
+inline bool track_link(const MeshShape& s)
+{
+    if (!s.known) return false;
+    static constexpr double kLinks[5][6] = {{-0.180, 0.136, -0.125, 0.125, -0.039, 0.121}, {-0.180, 0.136, -0.250, 0.250, -0.039, 0.121}, {-0.301, 0.224, -0.250, 0.250, -0.065, 0.201},
+                                            {-0.295, 0.229, -0.375, 0.375, -0.065, 0.201}, {-0.409, 0.322, -0.625, 0.625, -0.090, 0.281}};
+    const double box[6] = {s.lo.x, s.hi.x, s.lo.y, s.hi.y, s.lo.z, s.hi.z};
+    for (const auto& k : kLinks)
+        if (std::equal(box, box + 6, k, [](double a, double b) { return std::fabs(a - b) < 0.004; })) return true;
+    return false;
+}
+inline LinkPose link_as_drawn(const MeshShape& s, const Placed& p)
+{
+    LinkPose l;
+    l.middle = p.point((s.lo + s.hi) * 0.5);
+    const V3 size = (s.hi - s.lo) * 0.5;
+    const double half[3] = {size.x, size.y, size.z};
+    V3* const to[3] = {&l.x, &l.y, &l.z};
+    for (int k = 0; k < 3; ++k) {
+        const V3 a = p.way({k == 0 ? 1.0 : 0.0, k == 1 ? 1.0 : 0.0, k == 2 ? 1.0 : 0.0});
+        const double n = len(a);
+        *to[k] = a * (1 / std::max(n, 1e-9)), l.half[k] = float(half[k] * n);
+    }
+    l.packed = 0;
+    return l;
+}
+// The snow on the links: as much as any wheel has that runs in the same track (some of them never touch the ground). Those without are left out.
+inline void snow_on_links(std::vector<LinkPose>& links, const std::vector<WheelPose>& tyres)
+{
+    for (LinkPose& l : links) {
+        l.packed = 0;
+        for (const WheelPose& t : tyres)
+            if (const V3 d = l.middle - t.at; len(d) < 9 && std::fabs(dot(d, t.axle)) < t.half_width + 0.15 && std::fabs(dot(l.y, t.axle)) > 0.9) l.packed = std::max(l.packed, t.packed);
+    }
+    std::erase_if(links, [](const LinkPose& l) { return l.packed < 0.02f; });
+}
+
 // The line a blade meets the ground on, seen the way it goes: places every kStep from its left to its right.
 struct BladeLine {
     static constexpr double kStep = 0.125;
@@ -166,8 +203,29 @@ struct SnowGround {
     double lying = 0;                          // how much snow there is, 0..1
 };
 // reach: how high over the ground it may be (one that is at work bounces, and stays at work).
-constexpr double kBladeReach = 0.16, kBladeBounce = 0.38, kBladeCuts = 0.20; // (kBladeCuts: up to there one at work takes the snow under it)
-inline BladeLine blade_line(const MeshShape& s, const Placed& m, V3 heading, const SnowGround& ground, double reach = kBladeReach)
+// (kBladeCuts: up to there one at work takes the snow under it; kPlainReach: what can't be anything but a blade is at work from there on, as many
+// are carried a hand's breadth over the ground: it must not depend on whether it has dipped; kBladeEnds: how high an end of one held askew may be)
+constexpr double kBladeReach = 0.16, kBladeBounce = 0.38, kBladeCuts = 0.24, kPlainReach = 0.26, kBladeEnds = 0.60;
+// A part of its own that can't be anything but a blade: wide across its way, thin along it, upright. (A car's body is longer than it is wide.)
+inline bool plain_blade(const MeshShape& s, const Placed& m, V3 heading)
+{
+    const double flat = std::hypot(heading.x, heading.z);
+    if (!s.known || flat < 1e-6) return false;
+    const V3 side[3] = {m.way({s.hi.x - s.lo.x, 0, 0}), m.way({0, s.hi.y - s.lo.y, 0}), m.way({0, 0, s.hi.z - s.lo.z})};
+    double high = 0, longest = 0;
+    int k = 0;
+    for (int i = 0; i < 3; ++i) {
+        high += std::fabs(side[i].y);
+        if (const double l = std::hypot(side[i].x, side[i].z); l > longest) longest = l, k = i;
+    }
+    if (longest < 1.2 || high < 0.25) return false;
+    const V3 way = {side[k].x / longest, 0, side[k].z / longest};
+    double deep = 0;                                                       // across its long way
+    for (int i = 0; i < 3; ++i) if (i != k) deep += std::fabs(side[i].x * way.z - side[i].z * way.x);
+    return deep < std::min(0.5 * longest, 1.8) && std::fabs(way.x * heading.x + way.z * heading.z) < 0.87 * flat;
+}
+// ends: beside what is at the ground, how high the rest of it may be (0: no higher than that).
+inline BladeLine blade_line(const MeshShape& s, const Placed& m, V3 heading, const SnowGround& ground, double reach = kBladeReach, double ends = 0)
 {
     BladeLine line;
     const double flat = std::hypot(heading.x, heading.z);
@@ -235,6 +293,49 @@ inline BladeLine blade_line(const MeshShape& s, const Placed& m, V3 heading, con
         i = last;
     }
     if (best * BladeLine::kStep < 0.6) return line;
+    // Held askew, one end of it is higher: that pushes too. (Else what slides there would come off in the middle of the lane.)
+    if (ends > 0) {
+        std::vector<Bin> more = bins;
+        for (Bin& b : more) b.front = -1e9, b.back = 1e9;
+        const auto low_at = [&](int i) {                                   // over the ground there (what is known of it are places 12 cm apart: with the ones beside it)
+            double low = 1e9;
+            for (int k = std::max(i - 1, 0); k <= std::min(i + 1, kBins - 1); ++k) if (bins[size_t(k)].there) low = std::min(low, bins[size_t(k)].low - bins[size_t(k)].level);
+            return low;
+        };
+        for (const V3& local : s.points) {
+            const V3 p = m.point(local);
+            const int i = bin_of(p);
+            if (i < 0 || i >= kBins || (i >= best_from && i < best_from + best)) continue;
+            Bin& b = more[size_t(i)];
+            if (!b.there || p.y > b.low + 0.20) continue;
+            const double front = dot(p - m.at, ahead);
+            b.front = std::max(b.front, front), b.back = std::min(b.back, front);
+        }
+        for (const int way : {-1, 1}) {
+            std::vector<int> further;
+            for (int i = way < 0 ? best_from - 1 : best_from + best, gap = 0; i >= 0 && i < kBins && gap < 3; i += way) {
+                Bin& b = more[size_t(i)];
+                const double up = low_at(i);
+                if (b.front < -1e8 || up >= ends || b.level <= 0.3) { ++gap; continue; }
+                b.raised = std::max(up, 0.0), b.y = b.level, further.push_back(i), gap = 0;
+            }
+            if (further.size() < 3) {
+                // (the last places of one that is level: known by a corner farther back, or by nothing but what is higher up. Its edge goes on in line.)
+                const int end = way < 0 ? best_from : best_from + best - 1, inside = end - way * std::min(4, best - 1);
+                const double slope = inside != end ? (bins[size_t(end)].front - bins[size_t(inside)].front) / (end - inside) : 0;
+                std::erase_if(further, [&](int i) {
+                    Bin& b = more[size_t(i)];
+                    const double line_ = bins[size_t(end)].front + slope * (i - end), off = b.front - line_;
+                    b.front = line_, b.raised = std::min(b.raised, bins[size_t(end)].raised);
+                    return std::fabs(off) > 0.45;
+                });
+                if (further.empty()) continue;
+            }
+            for (const int i : further) bins[size_t(i)] = more[size_t(i)], on[size_t(i)] = 1;
+            if (way < 0) best += best_from - further.back(), best_from = further.back();
+            else best = further.back() - best_from + 1;
+        }
+    }
     for (const V3& local : s.points) {
         const V3 p = m.point(local);
         const int i = bin_of(p);
@@ -257,6 +358,14 @@ inline BladeLine blade_line(const MeshShape& s, const Placed& m, V3 heading, con
     }
     line.thin = sheet > 0;
     return line;
+}
+// ... as far up as it counts: at_work: it had a line a moment ago; floor: the bottom of something on wheels, no blade unless it is in the snow.
+constexpr double kFloorReach = 0.05; // (snow is some 7 cm deep)
+inline BladeLine blade_now(const MeshShape& s, const Placed& m, V3 heading, const SnowGround& ground, bool at_work, bool floor = false)
+{
+    if (floor) return blade_line(s, m, heading, ground, kFloorReach);
+    const bool plain = plain_blade(s, m, heading);
+    return blade_line(s, m, heading, ground, at_work ? kBladeBounce : plain ? kPlainReach : kBladeReach, plain ? kBladeEnds : 0);
 }
 
 // The front of something that isn't on the ground, seen the way it goes: a bumper, a hull, the bottom of a car. Places every kStep
@@ -414,6 +523,7 @@ public:
         uint64_t mesh = 0;
         V3 at, axle;          // unit vector
         double radius = 0, half_width = 0, turned = 0;
+        double under = 0;     // what it runs on between it and the ground: a track's links
         V3 speed;             // metres a second: at first; from then on how it goes itself is seen here (what is told is of all of its
         double spin = 0;      // make together, a parked car's too); radians a second, the same
     };
@@ -442,6 +552,7 @@ public:
     // From where it is looked at, and how far away what throws snow is still told of: a blade that is no longer in the lists there has
     // only gone out of sight, with the snow before it.
     V3 eye;
+    bool looked = true;       // things were drawn this frame: what isn't among them isn't there
     double sees = 1e9;
     // One frame. The lists are all there is now.
     void step(double dt, const SnowGround& ground, Piles& piles, const std::vector<Wheel>& wheels, const std::vector<Blade>& blades, const std::vector<Rotor>& rotors, const std::vector<Glider>& gliders = {},
@@ -460,10 +571,17 @@ public:
         for (const Body& b : bodies) push_on(ground, piles, b.line, b.speed, dt);
         plow(dt, ground, piles, blades, on);
         piles.step(dt, ground.height);
+        piles.look_over(eye, ground.height);
         glide(dt, ground, gliders);
         blow(dt, ground, rotors);
     }
     void clear() { *this = Thrower{}; }
+    // Nothing was drawn for so many seconds (another window was in front; clock_ goes on by a tenth of one at most): what was rolling has
+    // rolled on, as far as it can have come by itself. Called before the first step after it.
+    void paused(double seconds)
+    {
+        for (Known& k : known_) k.reach = 1.5 + std::hypot(k.speed.x, k.speed.z) * std::min(seconds, 20.0), k.reach_until = clock_ + 3;
+    }
     const std::vector<SprayEvent>& wheel_events() const { return wheel_events_; }
     const std::vector<SprayEvent>& blade_events() const { return blade_events_; }
     const std::vector<SprayEvent>& rotor_events() const { return rotor_events_; }
@@ -500,6 +618,7 @@ public:
 private:
     static constexpr size_t kMostWheelEvents = 520, kMostBladeEvents = 420, kMostRotorEvents = 620, kMostGlideEvents = 320;
     static constexpr double kStep = BladeLine::kStep;
+    static constexpr double kPlainSight = 26;      // metres from the eye: what is there is drawn from above, whoever looks where (it is out to some 38)
     static constexpr int kBins = 216, kMiddle = kBins / 2; // along a blade: 27 m
     static constexpr size_t kMostBlades = 16;
     struct Known {
@@ -509,6 +628,7 @@ private:
         double seen = 0, due = 0, radius = 0, turned = 0, spin = 0;
         V3 speed;             // its own
         bool now = false;
+        double reach = 0, reach_until = 0; // after a pause: how far off it may be, metres, and until when that holds
     };
     struct Bin {              // a step of a blade's width
         V3 foot;              // foremost place at the ground, in its mesh's own space
@@ -572,26 +692,44 @@ private:
         to.push_back(e);
     }
 
-    // Which of the wheels known so far each one is (null: a new one): first those that are where they should be; then those that
-    // weren't seen for a moment, as far as they can have come since; then those whose mesh is another now (what broke is built anew).
+    // Which of the wheels known so far each one is (null: a new one): the nearest pairs first, as far as each can have come since it was last
+    // seen; then those whose mesh is another now (what broke is built anew, within a frame or two).
+    // What was in plain sight and is gone is gone: something else of the same make that comes out of a workbench there has clean tyres.
     std::vector<Known*> who_is_who(const std::vector<Wheel>& wheels)
     {
+        std::erase_if(known_, [&](const Known& k) {
+            const double gone = clock_ - k.seen, limit = std::hypot(k.speed.x, k.speed.z) < 0.3 ? 0.2 : 1.0; // (one that is on its way: a moment longer)
+            return looked && k.reach_until <= clock_ && gone > limit && std::hypot(k.at.x - eye.x, k.at.z - eye.z) < kPlainSight;
+        });
         if (known_.size() + wheels.size() > 256) std::erase_if(known_, [&](const Known& k) { return clock_ - k.seen > 1; });
         known_.reserve(256 + 1);                                           // (they stay where they are while new ones come)
         std::vector<Known*> whose(wheels.size(), nullptr);
-        for (int round = 0; round < 3; ++round)
+        struct Pair {
+            double away;
+            size_t wheel;
+            Known* known;
+        };
+        std::vector<Pair> pairs;
+        for (int round = 0; round < 2; ++round) {
+            pairs.clear();
             for (size_t i = 0; i < wheels.size(); ++i) {
                 if (whose[i]) continue;
                 const Wheel& w = wheels[i];
-                double best = 1e18;
                 for (Known& k : known_) {
-                    const double gone = clock_ - k.seen;                   // seconds
-                    if (k.now || (round < 2 ? k.mesh != w.mesh : k.mesh == w.mesh || gone > 0.5 || std::fabs(k.radius - w.radius) > 0.1 * w.radius)) continue;
-                    const double d = len(k.at + k.speed * std::min(gone, 0.5) - w.at), most = round == 0 ? 1.5 : round == 1 ? 1.5 + 12 * std::min(gone, 2.0) : 0.6;
-                    if (d < most && d < best) best = d, whose[i] = &k;
+                    const double gone = clock_ - k.seen, fast = len(k.speed); // seconds
+                    if (k.now || (round == 0 ? k.mesh != w.mesh : k.mesh == w.mesh || gone > 0.15 || std::fabs(k.radius - w.radius) > 0.1 * w.radius)) continue;
+                    // (hit, it can be some 10 m/s faster or slower at once; put from its roof on its wheels it jumps by almost a metre; one that
+                    // stood hasn't gone anywhere)
+                    double most = std::max(0.35 + fast * std::min(gone, 2.0) + 10 * std::min(gone, fast < 0.3 ? 0.1 : 1.0), gone < 0.11 ? 1.0 : 0.0);
+                    if (round == 0 && k.reach_until > clock_) most = std::max(most, k.reach);
+                    if (round == 1) most = std::min(most, 0.6);
+                    if (const double d = len(k.at + k.speed * std::min(gone, 0.5) - w.at); d < most) pairs.push_back({d, i, &k});
                 }
-                if (whose[i]) whose[i]->now = true, whose[i]->mesh = w.mesh;
             }
+            std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) { return a.away < b.away; });
+            for (const Pair& p : pairs)
+                if (!whose[p.wheel] && !p.known->now) whose[p.wheel] = p.known, p.known->now = true, p.known->mesh = wheels[p.wheel].mesh;
+        }
         return whose;
     }
     void roll(double dt, const SnowGround& ground, std::vector<Wheel>& wheels)
@@ -608,7 +746,9 @@ private:
             if (!mine) {
                 if (known_.size() >= 256) continue;
                 mine = &known_.emplace_back();
-                mine->mesh = w.mesh, mine->speed = w.speed, mine->spin = w.spin;
+                mine->mesh = w.mesh;                                    // (how fast others of its make go says nothing of it)
+            } else if (mine->reach_until > 0) {                         // (how fast it went meanwhile isn't known: as it goes now)
+                mine->speed = w.speed, mine->spin = w.spin, mine->reach_until = 0;
             } else if (const double gone = clock_ - mine->seen; gone > 1e-4) {
                 const double soon = 1 - std::exp(-gone / 0.06);
                 mine->speed = mine->speed + ((w.at - mine->at) * (1 / gone) - mine->speed) * soon;
@@ -620,7 +760,7 @@ private:
             k.now = true, k.at = w.at, k.seen = clock_, k.radius = w.radius;
             const double flat = std::hypot(w.speed.x, w.speed.z), rim = std::fabs(w.spin) * w.radius;
             double y = 0;
-            const bool known = ground.height(w.at, y), touches = known && y > 0.3 && w.at.y - w.radius - y < 0.15 && w.at.y - w.radius - y > -0.8;
+            const bool known = ground.height(w.at, y), touches = known && y > 0.3 && w.at.y - w.radius - y < 0.15 + w.under && w.at.y - w.radius - y > -0.8;
             // Which way it goes; one that only spins throws the way its tread moves.
             V3 ahead = flat > 0.4 ? V3{w.speed.x / flat, 0, w.speed.z / flat} : V3{};
             const double pressed = touches ? ground.pressed(w.at + ahead * (w.radius + 0.5)) : 1;
@@ -1008,8 +1148,8 @@ private:
         const bool heaps = piles.any(x0 - more, z0 - more, x1 + more, z1 + more);
         double fresh = 0;
         const double under_it = !p.backs && len(p.wheels) > 0.5 && p.gone < 0.6 ? 0.40 : 0;
-        // (one that has bounced up passes over what is lower)
-        const auto under = [&](int k, long long x, long long z) { const double up = p.bins[size_t(k)].raised; return up < 0.10 || piles.peek(x, z) > up; };
+        // (one that has bounced up passes over what is lower; what clears the ground leaves no foot of a pile there either)
+        const auto under = [&](int k, long long x, long long z) { const double up = p.bins[size_t(k)].raised; return up <= kBladeCuts || piles.peek(x, z) > up; };
         for (long long z = Piles::cell_of(z0 - more); z <= Piles::cell_of(z1 + more); ++z)
             for (long long x = Piles::cell_of(x0 - more); x <= Piles::cell_of(x1 + more); ++x) {
                 const double cx = Piles::middle_of(x), cz = Piles::middle_of(z);

@@ -215,6 +215,18 @@ public:
         if (active_.empty()) due_ = std::min(due_, 1.0);
         if (clock_ - cooled_ > 1) cooled_ = clock_, cool();
     }
+    // One of the tiles near the eye, each every ten seconds: its ground is put right where it was noted wrong (by another game too, or before
+    // the ground there was known). For this game alone: others do the same when they come near.
+    void look_over(V3 eye, const Ground& ground)
+    {
+        if (tiles_.empty() || !ground || clock_ < looks_over_) return;
+        looks_over_ = clock_ + 0.05;
+        Tile* oldest = nullptr;
+        uint64_t key = 0;
+        for (auto& [k, t] : tiles_)
+            if (t.some && clock_ - t.looked > 10 && std::hypot((key_x(k) + 0.5) * kTileMetres - eye.x, (key_z(k) + 0.5) * kTileMetres - eye.z) < 34 && (!oldest || t.looked < oldest->looked)) oldest = &t, key = k;
+        if (oldest) right_ground(*oldest, key_x(key), key_z(key), ground);
+    }
     // Snow that fell on it all, in the steps the tracks fill in by (255 and a track is gone): a pile that nothing more is done to
     // goes under with the lane it lies beside, evenly.
     void fall(double steps) { if (steps > 0) fell_ += steps; }
@@ -368,7 +380,7 @@ public:
         const float left = float(left_after(ago));
         for (size_t i = 0; i < share::kPileCells; ++i)
             if (cells.whole || cells.has[i]) t.h[i] = float(cells.h[i] * share::kPileUnit) * left;
-        if (!cells.ground.empty() && (cells.whole || t.base.empty())) metres(cells.ground, t.base), t.edge = -1, t.edge_again = -1e9;
+        if (!cells.ground.empty() && (cells.whole || t.base.empty())) metres(cells.ground, t.base), t.edge = -1, t.edge_again = -1e9, t.looked = -1e9;
         if (t.base.empty()) t.base.assign(share::kPileBases, 0);
         if (cells.whole) t.steps = cells.steps;
         else share::add_steps(t.steps, cells.steps);
@@ -426,6 +438,7 @@ private:
         double born = 0, baked = 0;                 // how much snow had fallen when something was last done to it; ... what `h` or `packed` is as of
         double scale = 1;                           // (Look::scale, as of `baked`)
         double edge_again = -1e9;                   // when its ground is looked at again (edge)
+        double looked = -1e9;                       // when it was last put right (right_ground)
         uint32_t seen = 0;                          // goes up when it looks different
         Box box[2];                                 // where it does
     };
@@ -604,7 +617,100 @@ private:
         for (const size_t i : hangs_) t.h[i] = 0;
         t.known = false, t.told.clear(), t.told_steps.clear();          // (others get it with its ground)
         note(t);
+        if (clock_ - t.looked > 0.25) right_ground(t, tx, tz, ground);  // (all around it too: not one square at another height than those beside it)
         cells_new(t, tx, tz, ax, az, bx, bz);
+    }
+    static V3 place(long long tx, long long tz, int i, double y)
+    {
+        constexpr double kStep = kTileMetres / (kBase - 1);
+        return {double(tx) * kTileMetres + (i % kBase) * kStep, y, double(tz) * kTileMetres + (i / kBase) * kStep};
+    }
+    // The ground's height at one of a tile's places, from that of the one before it: as it is where it goes on evenly, else level.
+    // (up and down a hill too, as steep as 60 degrees: there the ground is half as high half the way, or it goes on beyond as it does here,
+    // where a hill begins or ends. A wall or an edge does neither.)
+    static double level(long long tx, long long tz, int i, double from, const Ground& ground, int before = -1)
+    {
+        double y = 0, half = 0;
+        if (!ground || !ground(place(tx, tz, i, from), y)) return from;
+        const double rise = std::fabs(y - from);
+        if (rise < 0.35 || (before < 0 && rise < 0.5)) return y;
+        if (before < 0 || rise > 1.1) return from;
+        V3 mid = place(tx, tz, i, from);
+        const V3 was = place(tx, tz, before, from);
+        mid.x = (mid.x + was.x) / 2, mid.z = (mid.z + was.z) / 2;
+        if (ground(mid, half) && std::fabs(half - (y + from) / 2) < 0.12 + 0.22 * rise) return y;
+        V3 on = place(tx, tz, i, y), back = was;
+        on.x += on.x - was.x, on.z += on.z - was.z, back.x -= on.x / 2 - was.x / 2, back.z -= on.z / 2 - was.z / 2;
+        const auto as_here = [&](double more) { return more * (y - from) > 0 && std::fabs(more) > 0.6 * rise && std::fabs(more) < 1.7 * rise; };
+        if (double far_ = 0; ground(on, far_) && as_here(far_ - y)) return y;
+        if (double far_ = 0; ground(back, far_) && as_here(from - far_)) return y;
+        return from;
+    }
+    // A tile's ground, put right from the places where it is as the real one, on and on wherever that goes on evenly: not over a wall, nor onto
+    // a roof. What it had is kept where snow would lose its ground by it (at the top of an edge).
+    void right_ground(Tile& t, long long tx, long long tz, const Ground& ground)
+    {
+        t.looked = clock_;
+        if (!ground || t.base.empty()) return;
+        constexpr int kAll = int(share::kPileBases);
+        std::array<double, kAll> real{};
+        std::array<char, kAll> is{}, held{};                            // is: 1 as the real one, 2 to be
+        std::vector<int> turn;
+        bool wrong = false;
+        for (int i = 0; i < kAll; ++i) {
+            const double was = t.base[size_t(i)];
+            if (!ground(place(tx, tz, i, was), real[size_t(i)])) { real[size_t(i)] = std::numeric_limits<double>::quiet_NaN(); continue; }
+            if (std::fabs(real[size_t(i)] - was) <= 0.35) is[size_t(i)] = 1, turn.push_back(i);
+            else wrong = true;
+        }
+        if (!wrong || turn.empty()) return;
+        const std::vector<int> right = turn;
+        std::vector<float> now;
+        for (int again = 0; again < 12; ++again) {
+            now = t.base, turn = right;
+            std::array<char, kAll> done = is;
+            bool some = false;
+            for (const int i : right) now[size_t(i)] = float(real[size_t(i)]); // (those that are a little off too, once it is done)
+            for (size_t n = 0; n < turn.size(); ++n) {
+                const int i = turn[n], x = i % kBase, z = i / kBase;
+                for (int side = 0; side < 4; ++side) {
+                    const int ox = x + (side == 0 ? -1 : side == 1 ? 1 : 0), oz = z + (side == 2 ? -1 : side == 3 ? 1 : 0), o = oz * kBase + ox;
+                    if (ox < 0 || oz < 0 || ox >= kBase || oz >= kBase || done[size_t(o)] || held[size_t(o)] || std::isnan(real[size_t(o)])) continue;
+                    if (std::fabs(level(tx, tz, o, real[size_t(i)], ground, i) - real[size_t(o)]) > 0.02) continue;
+                    now[size_t(o)] = float(real[size_t(o)]), done[size_t(o)] = 2, some = true, turn.push_back(o);
+                }
+            }
+            if (!some) return;
+            // Snow that lay on its ground and wouldn't any more: the corners of that square stay as they were.
+            bool lost = false;
+            const share::PileCells* small_ = t.h.empty() ? &unpacked(t) : nullptr;
+            const auto between = [](const std::vector<float>& b, int i, int j, double u, double v) {
+                const size_t k = size_t(j) * kBase + size_t(i);
+                return (b[k] * (1 - u) + b[k + 1] * u) * (1 - v) + (b[k + kBase] * (1 - u) + b[k + kBase + 1] * u) * v;
+            };
+            for (int q = 0; q < (kBase - 1) * (kBase - 1); ++q) {
+                const int i = q % (kBase - 1), j = q / (kBase - 1);
+                const size_t k[4] = {size_t(j) * kBase + size_t(i), size_t(j) * kBase + size_t(i) + 1, size_t(j + 1) * kBase + size_t(i), size_t(j + 1) * kBase + size_t(i) + 1};
+                if (std::none_of(k, k + 4, [&](size_t c) { return done[c] == 2; }) || !t.high[size_t(j / 2 * kBlocks + i / 2)]) continue;
+                int worse = 0;
+                for (int c = 0; c < kBaseStep * kBaseStep; ++c) {
+                    const int cx = i * kBaseStep + c % kBaseStep, cz = j * kBaseStep + c / kBaseStep;
+                    const size_t at = size_t(cz) * kTile + size_t(cx);
+                    if (small_ ? small_->h[at] < 2 : t.h[at] < 0.01f) continue;
+                    const double u = (c % kBaseStep + 0.5) / kBaseStep, v = (c / kBaseStep + 0.5) / kBaseStep, was = between(t.base, i, j, u, v), then = between(now, i, j, u, v);
+                    double there = 0;
+                    if (!ground({(double(tx) * kTile + cx + 0.5) * kCell, was, (double(tz) * kTile + cz + 0.5) * kCell}, there)) continue;
+                    worse += (std::fabs(then - there) > kEdge) - (std::fabs(was - there) > kEdge);
+                }
+                if (worse <= 0) continue;
+                for (const size_t c : k) if (done[c] == 2) held[c] = 1, lost = true;
+            }
+            if (!lost) break;
+            now = t.base;                                               // (should it never settle: as it was)
+        }
+        if (now == t.base) return;
+        t.base = std::move(now), t.edge = -1, t.edge_again = -1e9, ++version_;
+        cells_new(t, tx, tz, 0, 0, kTile, kTile);
     }
     Tile& at_work(long long tx, long long tz, V3 near_, const Ground& ground)
     {
@@ -628,30 +734,10 @@ private:
                 if (const float y = o->base[size_t(oz * kBase + ox)]; even(y)) t.base[size_t(mz * kBase + mx)] = y;
             }
         const double step = kTileMetres / (kBase - 1);
-        auto place = [&](int i, double y) { return V3{double(tx) * kTileMetres + (i % kBase) * step, y, double(tz) * kTileMetres + (i / kBase) * step}; };
         const int first = std::clamp(int(std::lround((near_.z - double(tz) * kTileMetres) / step)), 0, kBase - 1) * kBase + std::clamp(int(std::lround((near_.x - double(tx) * kTileMetres) / step)), 0, kBase - 1);
-        // (up and down a hill too, as steep as 60 degrees: there the ground is half as high half the way, or it goes on beyond as it does here,
-        // where a hill begins or ends. A wall or an edge does neither.)
-        auto level = [&](int i, double from, int before = -1) {
-            double y = 0, half = 0;
-            if (!ground || !ground(place(i, from), y)) return from;
-            const double rise = std::fabs(y - from);
-            if (rise < 0.35 || (before < 0 && rise < 0.5)) return y;
-            if (before < 0 || rise > 1.1) return from;
-            V3 mid = place(i, from);
-            const V3 was = place(before, from);
-            mid.x = (mid.x + was.x) / 2, mid.z = (mid.z + was.z) / 2;
-            if (ground(mid, half) && std::fabs(half - (y + from) / 2) < 0.12 + 0.22 * rise) return y;
-            V3 on = place(i, y), back = was;
-            on.x += on.x - was.x, on.z += on.z - was.z, back.x -= on.x / 2 - was.x / 2, back.z -= on.z / 2 - was.z / 2;
-            const auto as_here = [&](double more) { return more * (y - from) > 0 && std::fabs(more) > 0.6 * rise && std::fabs(more) < 1.7 * rise; };
-            if (double far_ = 0; ground(on, far_) && as_here(far_ - y)) return y;
-            if (double far_ = 0; ground(back, far_) && as_here(from - far_)) return y;
-            return from;
-        };
         std::vector<char> done(share::kPileBases, 0);
         std::vector<int> turn = {first};
-        if (std::isnan(t.base[size_t(first)])) t.base[size_t(first)] = float(level(first, near_.y));
+        if (std::isnan(t.base[size_t(first)])) t.base[size_t(first)] = float(level(tx, tz, first, near_.y, ground));
         done[size_t(first)] = 1;
         for (size_t n = 0; n < turn.size(); ++n) {
             const int i = turn[n], x = i % kBase, z = i / kBase;
@@ -659,7 +745,7 @@ private:
                 const int ox = x + (side == 0 ? -1 : side == 1 ? 1 : 0), oz = z + (side == 2 ? -1 : side == 3 ? 1 : 0);
                 if (ox < 0 || oz < 0 || ox >= kBase || oz >= kBase || done[size_t(oz * kBase + ox)]) continue;
                 const int o = oz * kBase + ox;
-                if (std::isnan(t.base[size_t(o)])) t.base[size_t(o)] = float(level(o, t.base[size_t(i)], i));
+                if (std::isnan(t.base[size_t(o)])) t.base[size_t(o)] = float(level(tx, tz, o, t.base[size_t(i)], ground, i));
                 done[size_t(o)] = 1, turn.push_back(o);
             }
         }
@@ -844,7 +930,7 @@ private:
     mutable uint64_t uses_ = 0;
     std::vector<float> weights_, steep_;
     std::vector<size_t> hangs_;
-    double clock_ = 0, due_ = 0, cooled_ = 0, fell_ = 0;
+    double clock_ = 0, due_ = 0, cooled_ = 0, fell_ = 0, looks_over_ = 0;
     size_t kept_bytes_ = 0;
     uint32_t version_ = 0, seen_ = 0, clears_ = 0;
 };

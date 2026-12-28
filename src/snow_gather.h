@@ -2,12 +2,14 @@
 // blades, rotors, sleds and bumpers snow_throw.h works with. No GL and no game here.
 #pragma once
 #include "snow_ground.h"
+#include "snow_marks.h"
 #include "snow_throw.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace xmas {
@@ -30,6 +32,7 @@ struct PartShape {
     MeshShape mesh;
     WheelShape wheel;
     int round = -1;                    // 1: a wheel; less: not known yet, or none (how often it was looked at)
+    int link = -1;                     // 1: a link of a tank's track, 0: not; -1: not known yet
 };
 
 class Gather {
@@ -37,6 +40,10 @@ public:
     static constexpr double kBlades = 40; // metres: as far as blades (and what drives into a pile) are looked at
     // What there is in this frame.
     std::vector<Thrower::Wheel> wheels;
+    static uint64_t mesh_name(unsigned vertices, unsigned indices) { return uint64_t(vertices) << 32 | indices; }
+    std::unordered_set<uint64_t> wheel_meshes, link_meshes; // (as the surfaces know them, for the marks they get there)
+    float mark(unsigned vertices, unsigned indices) const { const uint64_t k = mesh_name(vertices, indices); return wheel_meshes.count(k) ? kWheelMark : link_meshes.count(k) ? kLinkMark : kVehicleMark; }
+    std::vector<LinkPose> links;          // of tanks' tracks, wherever they are drawn
     std::vector<Thrower::Blade> blades;   // (joined)
     std::vector<Thrower::Rotor> rotors;
     std::vector<Thrower::Glider> gliders;
@@ -48,7 +55,8 @@ public:
     template <class Map, class ShapeFor>
     void look(const std::vector<MeshDraw>& draws, V3 offset, V3 eye, double now, Map& map, ShapeFor&& shape_for, const SnowGround& ground, const Piles& piles)
     {
-        wheels.clear(), blades.clear(), rotors.clear(), gliders.clear(), bodies.clear(), sliders_.clear(), others_going_.clear(), parts_.clear(), no_wheels = 0;
+        wheels.clear(), blades.clear(), rotors.clear(), gliders.clear(), bodies.clear(), sliders_.clear(), others_going_.clear(), parts_.clear(), links.clear(), no_wheels = 0;
+        wheel_meshes.clear(), link_meshes.clear();
         for (const MeshDraw& d : draws) {
             if (!map.moves_with(d.vertices)) continue;
             const Placed p = placed_of(d, offset);
@@ -58,9 +66,14 @@ public:
             if (!(away < 60) || !p.seen()) continue;
             // (what is known to be a wheel stays one, whatever a crash makes it do)
             PartShape* const shape = &shape_for(d, p, state, away < kBlades || state.roller || std::fabs(state.whirl) > 4);
+            if (shape->link < 0 && shape->mesh.known) shape->link = track_link(shape->mesh);
+            if (shape->link > 0) {                 // (it is no blade either, however it scrapes along)
+                links.push_back(link_as_drawn(shape->mesh, p)), link_meshes.insert(mesh_name(d.vertices, d.indices)), map.set_link(d);
+                continue;
+            }
             if (shape->round > 0 || (state.roller && std::fabs(state.whirl) <= 4)) {
                 Thrower::Wheel w;
-                if (as_wheel(shape->mesh, shape->round, shape->wheel, p, state, shape_name(d, p.stretch()), w)) wheels.push_back(w);
+                if (as_wheel(shape->mesh, shape->round, shape->wheel, p, state, shape_name(d, p.stretch()), w)) wheels.push_back(w), wheel_meshes.insert(mesh_name(d.vertices, d.indices));
                 else ++no_wheels;
                 continue;
             }
@@ -74,6 +87,10 @@ public:
             if (!piles.empty() && std::hypot(state.speed.x, state.speed.z) > 0.3) others_going_.push_back(s);
             if (state.drags) sliders_.push_back(s);
         }
+        // A wheel in a track stands on its links.
+        for (Thrower::Wheel& w : wheels)
+            for (const LinkPose& l : links)
+                if (const V3 d = l.middle - w.at; std::fabs(dot(d, w.axle)) < w.half_width + 0.15 && std::fabs(dot(l.y, w.axle)) > 0.9 && len(d) < w.radius + 2.5 * l.half[2]) { w.under = 2 * l.half[2]; break; }
         slide(now, map, ground);
         go_into(now, ground, piles);
         if (now - tidied_ > 5) tidied_ = now, std::erase_if(memory_, [&](const auto& m) { return now - m.second.seen > 30; });
@@ -90,6 +107,7 @@ private:
     };
     struct Memory {                       // of one part
         double seen = 0, worked = -1e9;   // worked: when it last had a line, or was on the snow as a sled is
+        bool up = false;                  // it worked, and is off the ground now
         V3 heading;                       // the way it last went
         Gliding gliding;
         // Where it is low, looked at now and then; in between that goes along with it.
@@ -155,13 +173,14 @@ private:
                 const bool glides = flat > 0.12 ? m.gliding.look(on) : m.gliding.sure >= 3;
                 map.set_glides(*l.draw, l.state.part, glides);
                 if (glides) {                      // (looked at every frame, as a blade at work is)
-                    m.worked = now;
+                    m.worked = now, m.up = false;
                     if (!on.empty()) gliders.push_back({b.speed, std::move(on)});
                     continue;
                 }
-                b.line = blade_line(l.shape->mesh, l.placed, m.heading, ground, floor ? kFloorReach : at_work ? kBladeBounce : kBladeReach), b.here = true;
+                b.line = blade_now(l.shape->mesh, l.placed, m.heading, ground, at_work, floor), b.here = true;
                 map.set_works(*l.draw, l.state.part, !b.line.places.empty(), b.line.thin);
-                if (!b.line.places.empty()) m.worked = now;
+                m.up = b.line.places.empty();
+                if (!m.up) m.worked = now;
             }
             parts_.push_back(std::move(b));
         }
@@ -189,7 +208,7 @@ private:
         for (const Slider& l : others_going_) {
             Memory& m = memory_[l.part];
             m.seen = now;
-            if (now - m.worked < 1.5 || !l.shape->mesh.known) continue; // (a blade)
+            if ((now - m.worked < 1.5 && !m.up) || !l.shape->mesh.known) continue; // (a blade; one that was lifted a moment ago goes into what is higher)
             const MeshShape& mesh = l.shape->mesh;
             const V3 middle = l.placed.point((mesh.lo + mesh.hi) * 0.5), v = l.state.speed;
             const double reach = len(l.placed.point(mesh.hi) - l.placed.point(mesh.lo)) * 0.5 + 0.5, flat = std::hypot(v.x, v.z);
@@ -212,7 +231,6 @@ private:
         }
     }
 
-    static constexpr double kFloorReach = 0.05; // metres over the ground: snow is some 7 cm deep
     std::vector<Slider> sliders_, others_going_; // (others_going_: what else moves, for the piles in its way)
     std::vector<Thrower::Blade> parts_;
     std::unordered_map<uint64_t, Memory> memory_;

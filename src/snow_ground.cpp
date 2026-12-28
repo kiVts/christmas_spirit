@@ -35,7 +35,7 @@ in float height;
 out vec4 color;
 uniform int rolls, scrapes;
 // Kept at their highest: the top, minus the underside, the top of what rolls, minus the underside of what scrapes.
-void main() { color = vec4(height, -height, rolls != 0 ? height : -1000.0, scrapes != 0 ? -height + float(scrapes - 1) * 0.07 : -1000.0); } // (scrapes 2: a blade at work, a little lower than it is)
+void main() { color = vec4(height, -height, rolls != 0 ? height : -1000.0, scrapes != 0 ? -height + float(scrapes - 1) * 0.13 : -1000.0); } // (scrapes 2: a blade at work, lower than it is: it clears as far up as it takes snow, kBladeCuts)
 )";
 
 // A rectangle of the map (0..1), drawn at its place in the tracks' texture, which wraps around at its edges: four copies.
@@ -541,7 +541,7 @@ bool Movers::sort(const std::vector<MeshDraw>& draws, V3 offset, double dt, std:
             }
         if (m.frame != frame_) {
             if (m.frame + 1 == frame_) m.before.swap(m.now);
-            else m.before.clear(), m.came = frame_;
+            else m.before.clear(), m.came = frame_, m.link = false; // (another mesh may have its name now)
             if (m.before.empty()) m.first.clear();
             m.now.clear();
             m.frame = frame_, m.seen = clock_, m.count = 0;
@@ -701,13 +701,13 @@ bool Movers::sort(const std::vector<MeshDraw>& draws, V3 offset, double dt, std:
     }
     for (size_t i = 0; i < draws.size(); ++i) {
         const Mesh& m = *mesh[i];
-        mover[i] = m.roller ? rolls : m.mover ? moves : stands;
+        mover[i] = m.roller || (m.link && m.mover) ? rolls : m.mover ? moves : stands;
         if (!ways) continue;
         Way& w = (*ways)[i];
         if (shifted || !m.mover) w = {};
         const Pose* p = pose_of_[i] >= 0 ? &m.now[size_t(pose_of_[i])] : nullptr; // (none: one of hundreds)
         const V3 speed = p ? p->speed : m.speed;
-        const bool slides = m.mover && !m.roller && !m.rolling && (p ? p->drags : m.drags);
+        const bool slides = m.mover && !m.roller && !m.link && !m.rolling && (p ? p->drags : m.drags);
         w.glides = slides && p && p->glides, w.scrapes = slides && !w.glides && std::hypot(speed.x, speed.z) > 0.08, w.works = w.scrapes && p && p->works, w.thin = w.works && p->thin;
     }
     if (frame_ % 900 == 0) {
@@ -1028,6 +1028,7 @@ void GroundMap::read_pressed(long long wx, long long wz, bool leaving)
 void GroundMap::take_pressed(std::vector<PressedTile>& out)
 {
     out.clear();
+    if (all_look_ || !all_.empty()) tell_more(out);
     if (reads_.empty()) return;
     GLint pack = 0;
     glGetIntegerv(PIXEL_PACK_BUFFER_BINDING, &pack);
@@ -1070,6 +1071,81 @@ void GroundMap::take_pressed(std::vector<PressedTile>& out)
         it = reads_.erase(it);
     }
     glBindBuffer(PIXEL_PACK_BUFFER, GLuint(pack));
+}
+
+void GroundMap::share_all()
+{
+    if (own_) glDeleteTextures(1, &own_);
+    own_ = 0;                                                  // (made anew, from the tracks as they are)
+    forget_shared();
+    all_.clear(), all_look_ = false, all_due_ = true;
+}
+
+void GroundMap::share_anew()
+{
+    ++share_epoch_, ++distant_epoch_;
+    sharp_put_.clear(), wide_put_.clear(), form_put_.clear(), distant_put_.clear();
+}
+
+// share_all(), the part farther away: a tile now and then, made from the wide tracks' cells.
+void GroundMap::tell_more(std::vector<PressedTile>& out)
+{
+    if (all_look_) {
+        if (!kept_.empty()) return;                            // (not all of it is here yet)
+        all_look_ = false;
+        std::unordered_set<uint64_t> tiles;
+        store_.each([&](int x, int z) {
+            const long long a = x * (long long)TrackStore::kTile, b = z * (long long)TrackStore::kTile;
+            for (long long j = floor_div(b, kShareWide); j <= floor_div(b + TrackStore::kTile - 1, kShareWide); ++j)
+                for (long long i = floor_div(a, kShareWide); i <= floor_div(a + TrackStore::kTile - 1, kShareWide); ++i)
+                    if (share::tile_in_reach(int32_t(i), int32_t(j))) tiles.insert(share_key(i, j));
+        });
+        for (uint64_t key : tiles) all_.push_back({int32_t(uint32_t(key >> 32)), int32_t(uint32_t(key))});
+        const long long cx = share::tile_of(cx_), cz = share::tile_of(cz_);
+        const auto away = [&](const std::pair<int32_t, int32_t>& t) { return std::max(std::llabs(t.first - cx), std::llabs(t.second - cz)); };
+        std::sort(all_.begin(), all_.end(), [&](const auto& a, const auto& b) { return away(a) > away(b); });
+        constexpr size_t kMost = 16384;
+        if (all_.size() > kMost) all_.erase(all_.begin(), all_.end() - ptrdiff_t(kMost));
+    }
+    if (share_clock_ < all_at_) return;
+    static thread_local std::vector<uint8_t> from(TrackStore::kCells);
+    for (int most = 4; most > 0 && !all_.empty(); --most) {
+        const auto [x, z] = all_.back();
+        all_.pop_back();
+        const long long a0 = x * (long long)kShareWide, b0 = z * (long long)kShareWide;
+        uint8_t wide[share::kWideBytes] = {};
+        bool any = false;
+        for (long long tz = floor_div(b0, TrackStore::kTile); tz <= floor_div(b0 + kShareWide - 1, TrackStore::kTile); ++tz)
+            for (long long tx = floor_div(a0, TrackStore::kTile); tx <= floor_div(a0 + kShareWide - 1, TrackStore::kTile); ++tx) {
+                if (!store_.peek(int(tx), int(tz), from.data(), filled_)) continue;
+                const Span part = cut({a0, a0 + kShareWide, b0, b0 + kShareWide}, {tx * TrackStore::kTile, (tx + 1) * TrackStore::kTile, tz * TrackStore::kTile, (tz + 1) * TrackStore::kTile});
+                for (long long b = part.b0; b < part.b1; ++b)
+                    for (long long a = part.a0; a < part.a1; ++a) {
+                        const uint8_t v = from[size_t((b - tz * TrackStore::kTile) * TrackStore::kTile + a - tx * TrackStore::kTile)];
+                        wide[size_t((b - b0) * kShareWide + a - a0)] = v, any = any || v;
+                    }
+            }
+        if (!any) continue;
+        PressedTile t;
+        t.x = x, t.z = z, t.cells.assign(share::kBytes, 0);
+        const long long left = all_x_ - kSharpCells / 2, top = all_z_ - kSharpCells / 2;
+        any = false;
+        for (int j = 0; j < share::kTile; ++j)
+            for (int i = 0; i < share::kTile; ++i) {
+                const long long wx = x * kShareCells + i - left, wz = z * kShareCells + j - top;
+                if (wx >= 0 && wz >= 0 && wx < kSharpCells && wz < kSharpCells) continue; // (these go as they are)
+                const float u = std::clamp((i + 0.5f) / 3.2f - 0.5f, 0.0f, float(kShareWide - 1)), v = std::clamp((j + 0.5f) / 3.2f - 0.5f, 0.0f, float(kShareWide - 1));
+                const int iu = std::min(int(u), kShareWide - 2), iv = std::min(int(v), kShareWide - 2);
+                const uint8_t* w = wide + iv * kShareWide + iu;
+                const float fu = u - float(iu), fv = v - float(iv);
+                const uint8_t c = uint8_t((w[0] * (1 - fu) + w[1] * fu) * (1 - fv) + (w[kShareWide] * (1 - fu) + w[kShareWide + 1] * fu) * fv + 0.5f);
+                t.cells[2 * (size_t(j) * share::kTile + size_t(i))] = c, any = any || c;
+            }
+        if (!any) continue;
+        out.push_back(std::move(t));
+        all_at_ = share_clock_ + 0.1;
+        return;
+    }
 }
 
 bool GroundMap::wants_shared(int32_t x, int32_t z, uint32_t version) const
@@ -1373,6 +1449,7 @@ void GroundMap::melt()
         if (k.fence) glDeleteSync(k.fence), glDeleteBuffers(1, &k.buffer);
     kept_.clear();
     forget_shared();
+    all_.clear(), all_look_ = false;
     water_left_ = 0, poured.clear(), far_heat_.clear();
     held_feet_.clear(), held_poured_.clear(), held_dt_ = tracks_dt_ = 0, stepped_ = to_press_.due = false;
 }
@@ -1457,6 +1534,33 @@ void GroundMap::collect_tiles(bool wait)
     kept_.erase(kept_.begin(), kept_.begin() + intptr_t(done));
 }
 
+void GroundMap::keep_slots(const std::vector<FromSlot>& tiles)
+{
+    if (tiles.empty()) return;
+    GLint row = 0, align = 4;
+    glGetIntegerv(PACK_ROW_LENGTH, &row);
+    glGetIntegerv(PACK_ALIGNMENT, &align);
+    glPixelStorei(PACK_ROW_LENGTH, 0);
+    glPixelStorei(PACK_ALIGNMENT, 1);
+    GLuint buffer = 0;
+    glGenBuffers(1, &buffer);
+    glBindBuffer(PIXEL_PACK_BUFFER, buffer);
+    glBufferData(PIXEL_PACK_BUFFER, intptr_t(tiles.size() * TrackStore::kCells), nullptr, STREAM_READ);
+    target(wide_tracks_, 0);
+    glBindFramebuffer(READ_FRAMEBUFFER, fb_);
+    glReadBuffer(COLOR_ATTACHMENT0);
+    size_t at = 0;
+    for (const FromSlot& t : tiles) {
+        glReadPixels(t.at[0], t.at[1], TrackStore::kTile, TrackStore::kTile, RED, UNSIGNED_BYTE, reinterpret_cast<void*>(at));
+        kept_.push_back({t.x, t.z, at, buffer, nullptr, filled_});
+        at += TrackStore::kCells;
+    }
+    kept_.back().fence = glFenceSync(SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glBindBuffer(PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(PACK_ROW_LENGTH, row);
+    glPixelStorei(PACK_ALIGNMENT, align);
+}
+
 // The wide tracks' tiles around the camera: those out of reach go into the store, those in reach again come out of it.
 void GroundMap::follow_tiles(V3 eye)
 {
@@ -1469,7 +1573,7 @@ void GroundMap::follow_tiles(V3 eye)
         int at[2];
     };
     std::vector<Change> changes;
-    size_t leaving = 0;
+    std::vector<FromSlot> leaving;
     for (long long z = tz - kTiles / 2; z < tz + kTiles / 2; ++z)
         for (long long x = tx - kTiles / 2; x < tx + kTiles / 2; ++x) {
             // (the texture's start is half a map away from the world's)
@@ -1479,34 +1583,10 @@ void GroundMap::follow_tiles(V3 eye)
             if (slot.used && slot.x == x && slot.z == z) continue;
             changes.push_back({&slot, x, z, {sx * TrackStore::kTile, sz * TrackStore::kTile}});
             forget_wide(x, z); // (shared tiles over it: put again)
-            leaving += slot.used && slot.pressed;
+            if (slot.used && slot.pressed) leaving.push_back({slot.x, slot.z, {sx * TrackStore::kTile, sz * TrackStore::kTile}});
         }
     tile_x_ = tx, tile_z_ = tz, tiles_valid_ = true;
-    if (leaving) {
-        GLint row = 0, align = 4;
-        glGetIntegerv(PACK_ROW_LENGTH, &row);
-        glGetIntegerv(PACK_ALIGNMENT, &align);
-        glPixelStorei(PACK_ROW_LENGTH, 0);
-        glPixelStorei(PACK_ALIGNMENT, 1);
-        GLuint buffer = 0;
-        glGenBuffers(1, &buffer);
-        glBindBuffer(PIXEL_PACK_BUFFER, buffer);
-        glBufferData(PIXEL_PACK_BUFFER, intptr_t(leaving * TrackStore::kCells), nullptr, STREAM_READ);
-        target(wide_tracks_, 0);
-        glBindFramebuffer(READ_FRAMEBUFFER, fb_);
-        glReadBuffer(COLOR_ATTACHMENT0);
-        size_t at = 0;
-        for (const Change& c : changes)
-            if (c.slot->used && c.slot->pressed) {
-                glReadPixels(c.at[0], c.at[1], TrackStore::kTile, TrackStore::kTile, RED, UNSIGNED_BYTE, reinterpret_cast<void*>(at));
-                kept_.push_back({c.slot->x, c.slot->z, at, buffer, nullptr, filled_});
-                at += TrackStore::kCells;
-            }
-        kept_.back().fence = glFenceSync(SYNC_GPU_COMMANDS_COMPLETE, 0);
-        glBindBuffer(PIXEL_PACK_BUFFER, 0);
-        glPixelStorei(PACK_ROW_LENGTH, row);
-        glPixelStorei(PACK_ALIGNMENT, align);
-    }
+    keep_slots(leaving);
     target(wide_tracks_, 0);
     glDisable(BLEND);
     glUseProgram(clear_);
@@ -1524,7 +1604,9 @@ void GroundMap::follow_tiles(V3 eye)
                 break;
             }
         cells.resize(TrackStore::kCells);
-        const bool pressed = store_.count() && store_.take(int(c.x), int(c.z), cells.data(), filled_);
+        // (share_all() isn't done with what the store holds: it stays there as well)
+        const bool stays = all_look_ || !all_.empty();
+        const bool pressed = store_.count() && (stays ? store_.peek(int(c.x), int(c.z), cells.data(), filled_) : store_.take(int(c.x), int(c.z), cells.data(), filled_));
         *c.slot = {c.x, c.z, true, pressed};
         if (!pressed) {
             if (changes.size() == size_t(kTiles) * kTiles) continue;
@@ -1921,6 +2003,28 @@ bool GroundMap::tracks(V3 eye, unsigned noise, double lying, double refill, bool
             with_own(true);
             const float none[4] = {0, 0, 0, 0};
             glClearBufferfv(COLOR, 1, none);
+            if (all_due_) {                                    // (all of it so far was pressed here)
+                GLint read_fb = 0;
+                glGetIntegerv(READ_FRAMEBUFFER_BINDING, &read_fb);
+                target(tracks_, 0);
+                glBindFramebuffer(READ_FRAMEBUFFER, fb_);
+                glReadBuffer(COLOR_ATTACHMENT0);
+                glActiveTexture(TEXTURE0);
+                glBindTexture(TEXTURE_2D, own_);
+                glCopyTexSubImage2D(TEXTURE_2D, 0, 0, 0, 0, 0, kSharpCells, kSharpCells);
+                glBindTexture(TEXTURE_2D, 0);
+                mark_pressed({0, 0}, {kSize - kCell, kSize - kCell});
+                std::vector<FromSlot> pressed;
+                for (int sz = 0; sz < kTiles; ++sz)
+                    for (int sx = 0; sx < kTiles; ++sx)
+                        if (const Slot& t = slots_[sz][sx]; t.used && t.pressed) pressed.push_back({t.x, t.z, {sx * TrackStore::kTile, sz * TrackStore::kTile}});
+                keep_slots(pressed);
+                glBindFramebuffer(READ_FRAMEBUFFER, GLuint(read_fb));
+                all_due_ = false, all_look_ = true, all_x_ = cx_, all_z_ = cz_;
+                target(tracks_, 0);
+                glViewport(0, 0, kSharpCells, kSharpCells);
+                glBindVertexArray(empty_vao_);
+            }
         }
         if (own_) with_own(false);
         glEnable(BLEND);
@@ -2344,6 +2448,11 @@ void Movers::set_works(const MeshDraw& d, uint32_t part, bool works, bool thin)
 {
     if (const auto it = meshes_.find(key(d)); it != meshes_.end())
         for (Pose& p : it->second.now) if (!part || p.part == part) p.works = works, p.thin = thin;
+}
+
+void Movers::set_link(const MeshDraw& d)
+{
+    if (const auto it = meshes_.find(key(d)); it != meshes_.end()) it->second.link = true;
 }
 
 void Movers::set_glides(const MeshDraw& d, uint32_t part, bool glides)

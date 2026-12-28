@@ -1,5 +1,9 @@
 ﻿# Changelog
 
+## 0.3.4
+
+Christmas all year; snow builds up slowly; plows and tracks fully shared.
+
 ## 0.3.3
 
 Fixes a crash when the game starts while it snows in the menu.

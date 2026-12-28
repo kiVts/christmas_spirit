@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace xmas::gl {
@@ -62,6 +63,7 @@ constexpr GLenum TEXTURE_2D = 0x0DE1, TEXTURE0 = 0x84C0, FRAMEBUFFER = 0x8D40, D
     X(void, glBindTexture, GLenum, GLuint)                                                                          \
     X(void, glTexImage2D, GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*)               \
     X(void, glTexSubImage2D, GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void*)            \
+    X(void, glCopyTexSubImage2D, GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei)                       \
     X(void, glPixelStorei, GLenum, GLint)                                                                           \
     X(void, glTexParameteri, GLenum, GLenum, GLint)                                                                 \
     X(void, glActiveTexture, GLenum)                                                                                \
@@ -149,7 +151,14 @@ constexpr GLenum TEXTURE_2D = 0x0DE1, TEXTURE0 = 0x84C0, FRAMEBUFFER = 0x8D40, D
     X(void, glDepthFunc, GLenum)                                                                                    \
     X(void, glClearBufferfv, GLenum, GLint, const GLfloat*)
 
-#define XMAS_GL_DECL(ret, name, ...) using name##_t = ret(WINAPI*)(__VA_ARGS__); inline name##_t name = nullptr;
+// Until they are loaded (and for one the driver lacks) they do nothing and answer 0: a call that comes too early mustn't end the game.
+template <class F>
+struct Nothing;
+template <class R, class... A>
+struct Nothing<R(WINAPI*)(A...)> {
+    static R WINAPI call(A...) { return R(); }
+};
+#define XMAS_GL_DECL(ret, name, ...) using name##_t = ret(WINAPI*)(__VA_ARGS__); inline name##_t name = &Nothing<name##_t>::call;
 XMAS_GL_FUNCS(XMAS_GL_DECL)
 #undef XMAS_GL_DECL
 // GL 3.3 sampler objects: optional here (null when the driver has none).
@@ -209,11 +218,8 @@ inline bool load(const char** missing)
 {
     bool ok = true;
 #define XMAS_GL_LOAD(ret, name, ...)                                                                                \
-    name = reinterpret_cast<name##_t>(proc(#name));                                                                 \
-    if (!name && ok) {                                                                                              \
-        ok = false;                                                                                                 \
-        if (missing) *missing = #name;                                                                              \
-    }
+    if (void* const p = proc(#name)) name = reinterpret_cast<name##_t>(p);                                          \
+    else if (std::exchange(ok, false) && missing) *missing = #name;
     XMAS_GL_FUNCS(XMAS_GL_LOAD)
 #undef XMAS_GL_LOAD
     glBindSampler = reinterpret_cast<glBindSampler_t>(proc("glBindSampler"));
@@ -227,6 +233,33 @@ inline bool load(const char** missing)
         glTextureBarrier = barrier ? reinterpret_cast<glTextureBarrier_t>(proc(barrier)) : nullptr;
     }
     return ok;
+}
+
+// Whether they are there: loaded the first time anything asks with the game's context current. Whatever is drawn first may be any of the hooks
+// (a menu whose world has snow falling begins with its roof map), so each asks here before its first call.
+inline bool ready(const char** missing = nullptr)
+{
+    static int state = 0; // 1 all there, -1 one is missing
+    static const char* lacks = nullptr;
+    if (!state) {
+        using Current = HGLRC(WINAPI*)();
+        const HMODULE lib = GetModuleHandleW(L"opengl32.dll");
+        const auto current = lib ? reinterpret_cast<Current>(GetProcAddress(lib, "wglGetCurrentContext")) : nullptr;
+        if (!current || !current()) return false; // (asked again)
+        state = load(&lacks) ? 1 : -1;
+    }
+    if (missing) *missing = lacks;
+    return state > 0;
+}
+
+// The depth map that is drawn into now (0: none, or not known yet).
+inline GLuint depth_map_bound()
+{
+    GLint framebuffer = 0, name = 0;
+    if (!ready()) return 0;
+    glGetIntegerv(DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+    if (framebuffer > 0) glGetFramebufferAttachmentParameteriv(DRAW_FRAMEBUFFER, DEPTH_ATTACHMENT, ATTACHMENT_OBJECT_NAME, &name);
+    return GLuint(name);
 }
 
 // A uniform's values. GL writes as many as the uniform has (16 at most: a 4x4 matrix), not as many as the caller wants,
