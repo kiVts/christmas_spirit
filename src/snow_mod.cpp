@@ -37,6 +37,7 @@
 
 #include "game.h"
 #include "hooks.h"
+#include "live_settings.h"
 #include "log.h"
 #include "port_table.h"
 #include "sdk.h"
@@ -1731,6 +1732,7 @@ bool setup()
     load_settings(true);
     swml_handle timer = 0;
     swml2::task(SWML_LANE_GAME, &reload_task, nullptr, timer, 2000, 2000); // settings changes apply within 2 s
+    if (!dedicated_server()) settings_follow([] { load_settings(false); }); // at once, also in the main menu, where the game's thread doesn't run
     if (!dedicated_server()) swml2::task(SWML_LANE_RENDER, &tell_missing, nullptr, timer, 2000, 2000);
     return true;
 }

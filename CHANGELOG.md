@@ -1,5 +1,9 @@
 ﻿# Changelog
 
+## 0.3.6
+
+Snow keeps syncing for everyone on full servers, even with a slow player.
+
 ## 0.3.5
 
 Added a Lua hook for reading how much snow each player has plowed.

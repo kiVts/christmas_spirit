@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -36,7 +37,10 @@ using namespace share;
 constexpr const char* kTopic = "christmas_spirit.tracks";
 constexpr const char* kResults = "christmas_spirit.net.result";
 constexpr uintptr_t kIsHost = 0x140ceb6ff;     // the game's "this game hosts" flag (as Network Fixes and Physics Fixes read it)
-constexpr uint32_t kInFlight = 64;             // messages of ours the transport may have at once (it has 256 for every mod)
+constexpr size_t kInFlight = 64;               // messages of ours the transport may have at once (it has 256 for every mod)
+constexpr size_t kInFlightEach = 16;           // ... for each player, where there are more than two
+constexpr size_t kSlowEach = 4;                // ... where they don't go out
+constexpr uint64_t kSlowMs = 250, kLostMs = 30000; // not gone out for so long: the line is slow; nothing is heard of it any more
 constexpr uint64_t kTaskMs = 50;
 constexpr double kNear = 230;                  // metres to each side: tiles that can be in the maps (the wide one, a square, reaches 229 m)
 constexpr double kWantNear = 96;               // metres: tiles asked for (and their changes followed)
@@ -60,10 +64,10 @@ uint32_t g_clients = 0;                        // how many were made
 bool g_tell_tracks = false;                    // this game was alone and hosts now: its tracks are to be told
 HostSnow g_weather;
 uint64_t g_weather_ms = 0;
-std::atomic<uint32_t> g_in_flight{0};
+// What the transport has of ours and hasn't told of yet, by player: when each was given to it (they go out in order).
+std::unordered_map<uint64_t, std::deque<uint64_t>> g_on_way;
 std::atomic<double> g_track_minutes{150}, g_melt_minutes{15};
 std::atomic<bool> g_keep{true}; // a server keeps its snow for the next start (save_snow)
-uint64_t g_last_result_ms = 0;
 bool g_world_changed = false;
 // What the drawing side told (a game hosting counts its own snow too).
 SnowState g_own;
@@ -124,15 +128,32 @@ uint32_t new_session()
 
 // Under g_lock (game lane or render thread): a message to a peer. False: not now (the transport is full); a peer that is gone
 // takes nothing (true: dropped).
+// How many of them wait for the transport itself; what waits for one player's slow line says nothing about the others'.
+size_t on_way()
+{
+    const uint64_t now = now_ms();
+    size_t n = 0;
+    for (const auto& [peer, sent] : g_on_way) n += size_t(sent.end() - std::partition_point(sent.begin(), sent.end(), [&](uint64_t at) { return now >= at + kSlowMs; }));
+    return n;
+}
+// Whether a player takes another one.
+bool room_for(uint64_t to)
+{
+    const auto it = g_on_way.find(to);
+    if (it == g_on_way.end() || it->second.empty()) return true;
+    const uint64_t waits = now_ms() - std::min(now_ms(), it->second.front());
+    if (waits >= kLostMs) return it->second.clear(), true;
+    return it->second.size() < (waits >= kSlowMs ? kSlowEach : g_peers.size() < 2 ? kInFlight : g_peers.size() == 2 ? kInFlight / 2 : kInFlightEach);
+}
 bool send_to(uint64_t to, const std::vector<uint8_t>& m)
 {
     const auto it = g_peers.find(to);
     if (it == g_peers.end()) return true;
-    if (g_in_flight.load(std::memory_order_relaxed) >= kInFlight) return false;
+    if (!room_for(to) || on_way() >= kInFlight) return false;
     swml_handle op = 0;
     const swml_result r = swml2::send(it->second, kTopic, m.data(), uint32_t(m.size()), op);
     if (r == SWML_LIMIT) return false;
-    if (r == SWML_OK) g_in_flight.fetch_add(1, std::memory_order_relaxed);
+    if (r == SWML_OK) g_on_way[to].push_back(now_ms());
     return true;
 }
 
@@ -151,13 +172,14 @@ void on_message(const swml_event* e, void*)
     }
 }
 
-void on_result(const swml_event*, void*)
+void on_result(const swml_event* e, void*)
 {
-    uint32_t n = g_in_flight.load(std::memory_order_relaxed);
-    while (n && !g_in_flight.compare_exchange_weak(n, n - 1, std::memory_order_relaxed)) {
-    }
+    if (!e || !e->data || e->data_size < sizeof(swml_network_result)) return;
+    swml_network_result r;
+    std::memcpy(&r, e->data, sizeof r);
     std::lock_guard guard(g_lock);
-    g_last_result_ms = now_ms();
+    const auto it = g_on_way.find(peer_number(r.peer));
+    if (it != g_on_way.end() && !it->second.empty()) it->second.pop_front();
 }
 
 // The server's save: one file per save of each server (its folder and save_name), so another save or server never gets
@@ -400,7 +422,7 @@ void log_counts(uint64_t now)
               static_cast<unsigned long long>(g_client->received().filled()), static_cast<unsigned long long>(c.in), static_cast<unsigned long long>(c.bytes_in / 1024),
               static_cast<unsigned long long>(c.out), static_cast<unsigned long long>(c.bytes_out / 1024), static_cast<unsigned long long>(c.refused),
               static_cast<unsigned long long>(c.dropped), static_cast<unsigned long long>(c.queued_away), g_client->packs() ? "packed" : "the host is older: not packed", g_client->wides(), g_sent_tiles, g_put_tiles, g_put_wides, g_wants,
-              g_client->queued() / 1024, g_in_flight.load(std::memory_order_relaxed), g_shared_frames, g_frames);
+              g_client->queued() / 1024, unsigned(on_way()), g_shared_frames, g_frames);
     }
 }
 
@@ -413,6 +435,8 @@ void on_task(const swml_event*, void*)
     if (listed) {
         g_peers.clear();
         for (const swml_peer& p : peers) g_peers.emplace(peer_number(p), p);
+        std::erase_if(g_on_way, [](const auto& w) { return !g_peers.count(w.first); });
+        if (g_host) g_host->here([](uint64_t peer) { return g_peers.count(peer) != 0; }, now);
     }
     if (g_server && !g_hosting_told) {
         g_hosting_told = true;
@@ -420,15 +444,13 @@ void on_task(const swml_event*, void*)
         swlog(carried ? "snow tracks: hosting: players with Christmas Spirit see each other's tracks"
                       : "snow tracks: hosting, but players can't be reached: this server needs a newer SWML, or Network Fixes");
     }
-    // (results that never came: the transport went; nothing of ours is waiting)
-    if (g_in_flight.load(std::memory_order_relaxed) && now - g_last_result_ms > 5000) g_in_flight = 0, g_last_result_ms = now;
     if (!g_server) {
         const bool hosting = g_host_flag && *g_host_flag;
         if (hosting) {
             g_client.reset();
             if (g_world_changed) g_host.reset(), g_own_piles.reset();
             if (!g_host && (!g_peers.empty() || credit::wanted())) { // (alone, once a script asks who plows)
-                g_host = std::make_unique<Host>(new_session(), &send_to);
+                g_host = std::make_unique<Host>(new_session(), &send_to), g_host->room = &room_for;
                 g_own_piles = std::make_unique<PileClient>();
                 g_own_piles->send = [](PileMail&& m) { return g_host && g_host->from_own(m); };
                 g_own_piles->tells_all = true;     // (what was made while this game was alone)
@@ -496,7 +518,7 @@ bool start(bool server)
         return false;
     }
     if (server) {
-        g_host = std::make_unique<Host>(new_session(), &send_to, kServerStore);
+        g_host = std::make_unique<Host>(new_session(), &send_to, kServerStore), g_host->room = &room_for;
         g_weather_ms = now_ms(), g_saving.start(now_ms()), g_piles_ms = now_ms();
         g_save_name = save_file_name();
         if (g_save_name.empty()) swlog("snow tracks: this server has no save name, so the tracks last until it stops");
